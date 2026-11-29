@@ -38,6 +38,9 @@ host = "0.0.0.0"
 port = 8888
 slots = 8               # requests served at the same time
 context = 655360        # tokens per request (prompt + output); up to 1,048,576 with model.yarn_factor 4
+# Reply tokens (thinking + answer) of a request that sends no max_tokens / max_completion_tokens; 0 = all the room
+# left in the context. A request's own value wins (cut to the room as vLLM does).
+max_tokens = 131072
 chunk = 16384           # prompt rows per prefill step
 draft_depth = 4         # MTP drafts per round
 # Prefix checkpoints shared by all slots (≈ 55 MiB each): while a prompt is read, its state is kept at the start of its

@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.4 — 2026-11-29
+- A request that sends no `max_tokens` writes at most `server.max_tokens` (131,072 by default; 0 = all the room left, as before); a request's own value still wins.
+
 ## 0.1.3 — 2026-11-24
 - The image is named `qwen38-plus` (was `qwen38-engine/dev`) and built from `docker/Dockerfile` (was `docker/dev.Dockerfile`); what is in it is unchanged.
 

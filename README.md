@@ -233,6 +233,7 @@ All settings and their defaults are in [`serve.toml`](serve.toml) (with comments
 | `server.served_name` | `Qwen/Qwen3.8-Flash-Next` | The model name in the API |
 | `server.slots` | `8` | Requests served at the same time |
 | `server.context` | `655360` | Tokens a request (prompt + output); up to 1,048,576 (needs `model.yarn_factor` 4) |
+| `server.max_tokens` | `131072` | Reply tokens of a request that sends no `max_tokens` (0 = all the room left); a request's own value wins |
 | `server.chunk` | `16384` | Prompt rows a prefill step |
 | `server.kv_pool` | `true` | All requests' caches in one pool taken at start; false = `context` tokens a slot up front |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `15`, `0` | Memory left free on each machine after the pool; a cap on the pool (0 = all the room) |
@@ -312,7 +313,7 @@ runs in slices between the other requests' rounds, so their replies slow down bu
   `usage.completion_tokens` counts the end-of-sequence token (as vLLM).
 - Errors use vLLM's body `{"error": {"message", "type", "param", "code"}}` and texts. A prompt with no room left in the
   window is a 400 that states the window and the prompt's token count; a `max_tokens` larger than the room left is cut
-  to it (as vLLM).
+  to it (as vLLM). A request that sends no `max_tokens` writes at most `server.max_tokens` (131,072).
 - Special-token text a client writes — any of the tokenizer's added tokens: `<|im_end|>`, `<|im_start|>`, `<think>`,
   `<tool_call>`, image markers … in any message (system included), reasoning, tool-call arguments or tool definitions
   — is encoded as ordinary text, so only the chat template's own markers are control tokens (`server.plain_specials`;

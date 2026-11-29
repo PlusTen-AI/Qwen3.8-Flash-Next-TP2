@@ -81,7 +81,7 @@ ERR_TYPE = {400: "BadRequestError", 401: "AuthenticationError", 404: "NotFoundEr
             500: "InternalServerError", 503: "ServiceUnavailableError"}
 
 
-def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, media=None):
+def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, media=None, default_max=0):
     think_cfg = think_cfg or {}
     quote = chat.quote if plain_specials else None
     enc = chat.encode_shielded if plain_specials else chat.encode
@@ -126,8 +126,8 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
 
     def limits(b, n_prompt):
         """vLLM's rules: a prompt with no room left is an error (the window and the token count in the text — clients
-        such as Hermes read them to adapt); max_tokens beyond the room is cut to it; omitted = all the room. The room
-        keeps 2·depth positions for the last speculative round."""
+        such as Hermes read them to adapt); max_tokens beyond the room is cut to it; omitted = server.max_tokens (0: all
+        the room), cut to the room. The room keeps 2·depth positions for the last speculative round."""
         room = ctx - n_prompt - 2 * depth  # the last round writes cache positions up to prompt + max_tokens + 2·depth − 3
         if room < 1:
             raise BadRequest(f"This model's maximum context length is {ctx} tokens. However, your prompt contains "
@@ -135,7 +135,7 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
                              "Please reduce the length of the input prompt.", "input_tokens", n_prompt)
         mt = b.get("max_completion_tokens") if b.get("max_completion_tokens") is not None else b.get("max_tokens")
         if mt is None:
-            return room
+            return min(room, default_max) if default_max > 0 else room
         mt = int(mt)
         if mt < 1:
             raise BadRequest(f"max_tokens must be at least 1, got {mt}.", "max_tokens", mt)
