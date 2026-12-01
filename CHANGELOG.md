@@ -8,6 +8,8 @@ One line per change. The newest heading is the engine's version (shown on the se
 - `./stop.sh` also checks for a leftover server process, listening ports, `/dev/shm` files, RDMA queue pairs and checkpoint pages in the page cache (dropped if found), reported in one line.
 - Memory watch: while either node's MemAvailable is below `server.memory_floor_gib` (4), new requests wait (running ones go on); `/health` shows both nodes' memory and the KV pool.
 - `/metrics`: KV pool chunks (total, used, promised), MemAvailable per node, and accepted / verified drafts per draft position (vLLM's `spec_decode_num_accepted_tokens_per_pos`).
+- `server.decode_chunk` (0 = off, as before): while replies are being written, a long prompt is read in pieces of that many rows (≥ 512) with a reply round between two, so the replies no longer stall for a whole 16,384-row chunk (~3.3 s); the same output, the same checkpoints.
+- A prefix checkpoint taken when all checkpoint buffers are in use is saved over the oldest one in its memory (no stream wait, no unmap and map again); the same output.
 
 ## 0.1.4 — 2026-11-29
 - A request that sends no `max_tokens` writes at most `server.max_tokens` (131,072 by default; 0 = all the room left, as before); a request's own value still wins.

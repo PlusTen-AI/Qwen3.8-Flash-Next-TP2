@@ -43,6 +43,13 @@ context = 655360        # tokens per request (prompt + output); up to 1,048,576 
 # left in the context. A request's own value wins (cut to the room as vLLM does).
 max_tokens = 131072
 chunk = 16384           # prompt rows per prefill step
+# Prompt rows a prefill step reads while other requests are decoding (0 = chunk): a chunk is then read in pieces of
+# this many rows (≥ 512; the chunk's rest ≥ 512) with a decode round between two, so the running replies wait one piece
+# instead of a whole chunk (16,384 rows: ~3.3 s at 5,000 tok/s). The same output (a row's values do not depend on how
+# its prompt is split over steps, as when a prompt goes on from a checkpoint); the chunk ends and the checkpoints stay
+# where whole chunks put them. The prompt takes longer (smaller steps), so 0 is the most throughput; set it for smoother
+# streams while long prompts are read.
+decode_chunk = 0
 draft_depth = 4         # MTP drafts per round (1 … 15)
 # Prefix checkpoints shared by all slots (≈ 55 MiB each): while a prompt is read, its state is kept at the start of its
 # last message, 1,024 tokens before its end and at its last chunk boundary, so a later prompt that shares the text but

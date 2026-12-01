@@ -22,7 +22,9 @@ pool checkpoint's memory is pool chunks (mapped when it is taken, given back whe
 its room; when room is needed — for a checkpoint or for a request's caches — the least recently used of the pool
 checkpoints (saved or loaded longest ago, whichever slot holds it, busy or idle) and the idle slots (an emptied slot
 takes its checkpoints along) goes first — never the boundary checkpoint a prompt being read is rewriting, nor the ones
-taken or loaded in the same step. server.checkpoints is then only the most buffers there can be.
+taken or loaded in the same step. server.checkpoints is then only the most buffers there can be. When every buffer
+holds one, a new checkpoint is saved over the least recently used one: its pool chunks stay mapped (engine ckpt_drop
+keep — no stream sync, unmap and map again); a restore reads only bytes the newest save wrote, so nothing changes.
 KV pool (server.kv_pool; engine kv_*): the slots' caches share one pool of 2 MiB chunks, mapped as a sequence grows.
 A request is placed only when the pool can hold its prompt + min(max_tokens, server.output_reserve) on top of what the
 running requests may still map within theirs; checkpoints and idle slots (least recently used first) make room, else it
@@ -32,7 +34,14 @@ Each loop iteration: at most one prefill chunk, then one speculative round over 
 (Engine::spec_round: verify, exact accept, commit, new drafts). Prompts being read share the chunks so a long one does
 not starve the others: a prompt whose rest fits in one chunk cuts in (the fewest tokens left first) — it gets its first
 token after at most the chunk running now; prompts needing more chunks take turns, one chunk each (the one served
-longest ago first). A long read waits only for the others' tokens. One screen line per finished request.
+longest ago first). A long read waits only for the others' tokens. With server.decode_chunk, while other requests
+decode, a chunk is read in pieces of that many rows (≥ MIN_PIECE, the chunk's rest ≥ MIN_PIECE), one a loop, so the
+replies wait one piece instead of a whole chunk (a 16,384-row chunk ~3.3 s). The same bits: every engine kernel gives
+a row the same values however its sequence's rows are split over steps (linear.h, moe.h, gdn.h — the fp32 recurrence
+token by token —, qsa.h with the P009 selection, hc.h, PLE; the rule a prompt continued from a checkpoint already
+relies on), and a piece of ≥ MIN_PIECE rows runs the prefill kernels as the chunk does. The chunk ends stay where whole
+chunks put them (the boundary checkpoint is taken there only), the planned checkpoints fall in whichever piece holds
+their row. One screen line per finished request.
 Draft depth: server.draft_depth drafts every round (a round ends earlier only at a thinking budget or a forced tool
 call). Depth by load or by each request's acceptance gained nothing measurable (results/runs/20261112-2000-depth,
 20261113-0930-decode-p021-p023) and was removed."""
@@ -47,6 +56,8 @@ import qlog
 LOOP_SPAN, LOOP_PERIOD = 256, 8  # loop guard: the last 256 thinking tokens repeat a pattern of ≤ 8 tokens
 CKPT_TAIL = 1024  # a pool checkpoint this many tokens before a prompt's end
 CKPT_GAP = 512    # pool checkpoints closer than this to another one of the slot (or to the reuse start) are not taken
+MIN_PIECE = 512   # server.decode_chunk: a prompt piece has at least this many rows (far above the 64-row decode kernels,
+                  # at P009's 512-row prefill indexer: a piece runs the kernels a whole chunk runs)
 TOWER_SLICE_S = 0.25      # vision tower blocks per scheduler loop: about this long (replies keep flowing meanwhile)
 TOWER_SLICE_MAX_S = 4.0   # … or as long as the last prefill chunk while a prompt is read (equal turns), at most this
 TOWER_S_PER_ROW = 4.3e-6  # first guess of one block's time per patch row (4096² picture: 65,536 rows, 0.28 s a block)
@@ -83,6 +94,7 @@ class Req:
         self.t_place = self.t_pf = self.t_sse = None  # timing marks (app.timing)
         self.held = None  # (c0, c1): last prompt chunk whose head pass waits for the first token
         self.t_chunk = 0.0  # when this request's last prefill chunk ran (prompts needing several chunks take turns)
+        self.cend = None  # server.decode_chunk: the end of the prompt chunk being read (in pieces while others decode)
         self.pend = 0  # drafts pending for the next round (= the depth they were made with)
         self.verified = 0  # drafts verified over all rounds
         # thinking (set by the HTTP front for chat requests that think): budget in thinking tokens (None = none, 0 =
@@ -139,8 +151,10 @@ class Scheduler:
     mem = None  # memwatch.MemWatch (main.py): no new request is placed while its `low`; pool snapshots for /metrics
 
     def __init__(self, eng, eos, slots, ctx, chunk, depth, think_end=None, loop_guard=True, im_start=None,
-                 checkpoints=0, kv=None, output_reserve=32768, tower_jobs=None):
+                 checkpoints=0, kv=None, output_reserve=32768, tower_jobs=None, decode_chunk=0):
         self.eng, self.eos, self.ctx, self.chunk = eng, eos, ctx, chunk
+        # server.decode_chunk: prompt rows a prefill step reads while other requests decode (0: the whole chunk)
+        self.dchunk = max(MIN_PIECE, decode_chunk) if 0 < decode_chunk < chunk else 0
         self.im_start = im_start  # <|im_start|>: the last message of a prompt starts at its second-to-last one
         self.ck_free = list(range(slots, slots + checkpoints))  # pool buffers (engine ids after the slots' own)
         self.ck_owner, self.ck_time = {}, {}  # pool buffer → slot, last use
@@ -395,23 +409,27 @@ class Scheduler:
         self.ck_free.append(cid)
 
     def _ck_alloc(self, s, avoid=()):
-        """a pool buffer for slot s: a free one, else the least recently used one of the pool whoever holds it (a busy
-        slot's checkpoints serve a later request as an idle slot's do), except the boundary buffers of the prompts being
-        read (rewritten every chunk) and `avoid` (taken for the same step); with the shared KV pool also its memory
-        (_kv_room) → its id (None: none)"""
+        """a pool buffer for slot s: a free one (with the shared KV pool also its memory, _kv_room), else the least
+        recently used one of the pool whoever holds it (a busy slot's checkpoints serve a later request as an idle
+        slot's do), except the boundary buffers of the prompts being read (rewritten every chunk) and `avoid` (taken for
+        the same step) — the new checkpoint is saved over that one: the engine forgets it (its holder's reset leaves
+        it alone) but keeps its pool chunks mapped (ckpt_drop keep: no stream sync, unmap and map again; every
+        checkpoint takes the same bytes) until the caller's save, or a ckpt_drop if the step that saves it fails
+        (the buffer is the slot's by then: _ck_keep) → its id (None: none)"""
         keep = {x.ck_prog for x in self.running if x.state == "prefill"} | set(avoid)
-        if not self.ck_free:
+        if self.ck_free:
+            cid = self.ck_free.pop()
+            if self.kv is not None and not self._kv_room(self.kv.ckpt_chunks(), s, 0, keep | {cid}):
+                self.ck_free.append(cid)
+                return None
+        else:
             old = [c for c in self.ck_owner if c not in keep]
             if not old:
                 return None
             cid = min(old, key=lambda c: self.ck_time[c])
             del self.slots[self.ck_owner[cid]].ck[cid]
-            self._ck_free(cid)
+            self.eng.ckpt_drop(cid, True)
             self.ck_evicted += 1
-        cid = self.ck_free.pop()
-        if self.kv is not None and not self._kv_room(self.kv.ckpt_chunks(), s, 0, keep | {cid}):
-            self.ck_free.append(cid)
-            return None
         self.ck_owner[cid], self.ck_time[cid] = s.i, time.time()
         return cid
 
@@ -502,13 +520,27 @@ class Scheduler:
             return min(short, key=lambda r: (len(r.prompt) - r.pf, r.t_place))
         return min(pf, key=lambda r: (r.t_chunk, r.t_place))
 
+    def _piece(self, r, end):
+        """the end of the rows this prefill step reads from r.pf: its chunk's end (`end` when a chunk starts here) —
+        with server.decode_chunk, while other requests decode, a piece of the chunk (≥ MIN_PIECE rows, the chunk's rest
+        ≥ MIN_PIECE)"""
+        c0 = r.pf
+        if r.cend is None or r.cend <= c0:
+            r.cend = end
+        c1 = r.cend
+        if self.dchunk and c1 - c0 > self.dchunk and any(x.state in ("decode", "inject") for x in self.running):
+            c1 = c0 + self.dchunk
+            if r.cend - c1 < MIN_PIECE:
+                c1 = r.cend
+        return c1
+
     def _prefill_chunk(self, r):
         if self.last_in_chunk:
             return self._prefill_chunk_p011(r)
         s, P, L = r.slot.i, r.prompt, len(r.prompt)
         if r.pf < L - 1:  # rows before the last prompt token, with the head over them (next token known)
             c0 = r.pf
-            c1 = min(c0 + self.chunk, L - 1)
+            c1 = self._piece(r, min(c0 + self.chunk, L - 1))
             n = c1 - c0
             self.eng.step(P[c0:c1], list(range(c0, c1)), [s], [0, n], False, -1, self._ck_snaps(r, c0, c1))
             if c1 < L - 1:
@@ -518,7 +550,7 @@ class Scheduler:
                 r.held = (c0, c1)
             r.slot.hist += r.key[c0:c1]
             r.pf = c1
-            if c1 < L - 1:
+            if c1 < L - 1 and c1 == r.cend:  # a chunk's end (not a piece's)
                 self._ck_progress(r, c1)
             return
         # snapshot before the last token (the next turn shares at least this prefix), then the last token and the first
@@ -549,14 +581,15 @@ class Scheduler:
         is still the step's), the head over the last row and the drafts — the same values as the path above."""
         s, P, L = r.slot.i, r.prompt, len(r.prompt)
         c0 = r.pf
-        c1 = min(c0 + self.chunk, L)
+        c1 = self._piece(r, min(c0 + self.chunk, L))
         n = c1 - c0
-        if c1 < L:  # an earlier chunk: target rows, then the head over them (next token known)
+        if c1 < L:  # an earlier chunk (or piece): target rows, then the head over them (next token known)
             self.eng.step(P[c0:c1], list(range(c0, c1)), [s], [0, n], False, -1, self._ck_snaps(r, c0, c1))
             self.eng.mtp_step(P[c0 + 1:c1 + 1], list(range(c0, c1)), [s], [0, n], list(range(n)), True, False)
             r.slot.hist += r.key[c0:c1]
             r.pf = c1
-            self._ck_progress(r, c1)
+            if c1 == r.cend:  # a chunk's end (not a piece's)
+                self._ck_progress(r, c1)
             return
         r.t_pf = time.time()
         sr = max(0, n - 2)  # the slot's own checkpoint before the last two tokens (one when only the last runs)

@@ -165,7 +165,11 @@ class Engine {
   // those tokens leaves, bit for bit. Returns the token count, −1 if the buffer is empty or the slot's own. KvFull
   // (before anything changes) if the pool has too few chunks for the copies.
   int ckpt_share(int slot, int id);
-  void ckpt_drop(int id);
+  // The buffer holds no checkpoint any more (a load gets −1, its holder's reset leaves it alone); its pool chunks go
+  // back — keep = true: they stay mapped for a checkpoint saved over them next (ckpt_save / step snaps into this buffer:
+  // no stream sync, unmap and map; every checkpoint takes the same bytes and a load reads only those the newest save
+  // wrote); then given back as any checkpoint's (ckpt_drop, reset of the slot whose checkpoint it holds).
+  void ckpt_drop(int id, bool keep = false);
   int ckpt_buffers() const { return int(ck_.size()); }
   size_t ckpt_chunks() const;
   void snapshot(int slot) { ckpt_save(slot, slot); }

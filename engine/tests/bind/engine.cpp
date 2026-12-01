@@ -160,7 +160,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ckpt_save", [](int s, int id) { E->ckpt_save(s, id); }, py::arg("slot"), py::arg("id"), nogil());
   m.def("ckpt_load", [](int s, int id) { return E->ckpt_load(s, id); }, py::arg("slot"), py::arg("id"), nogil());
   m.def("ckpt_share", [](int s, int id) { return E->ckpt_share(s, id); }, py::arg("slot"), py::arg("id"), nogil());
-  m.def("ckpt_drop", [](int id) { E->ckpt_drop(id); }, py::arg("id"), nogil());
+  // keep: its pool chunks stay mapped for a checkpoint saved over them next (no stream sync / unmap / map)
+  m.def("ckpt_drop", [](int id, bool keep) { E->ckpt_drop(id, keep); }, py::arg("id"), py::arg("keep") = false,
+        nogil());
   m.def("ckpt_buffers", [] { return E->ckpt_buffers(); });
   m.def("ckpt_chunks", [] { return E->ckpt_chunks(); });
   // shared KV pool (init's kv_pool = true): take it (both ranks), then chunk accounting for admission

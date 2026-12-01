@@ -240,14 +240,15 @@ if sv["kv_pool"]:  # both ranks (rank 1 replays the call): the same number of ch
 sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], sv["draft_depth"], think_end=chat.think_end,
                   loop_guard=S["thinking"]["loop_guard"], im_start=chat.im_start, checkpoints=sv["checkpoints"],
                   kv=eng if sv["kv_pool"] else None, output_reserve=sv["output_reserve"],
-                  tower_jobs=mf.jobs if mf else None)
+                  tower_jobs=mf.jobs if mf else None, decode_chunk=sv["decode_chunk"])
 mw.attach(sched)
 mw.start()
 front.app = build(chat, sched, sv["served_name"], sv["context"], sched.depth, S["thinking"], sv["plain_specials"], mf,
                   default_max=sv["max_tokens"])
 d = chat.defaults
+pieces = f" (pieces of {sched.dchunk:,} while replies run)" if sched.dchunk else ""
 qlog.ok("serve", f"http://{sv['host']}:{sv['port']}/v1 · {sv['served_name']} · {sv['slots']} slots × "
-                 f"{sv['context'] // 1024}K · chunk {sv['chunk']} · MTP depth {sv['draft_depth']} · default sampling "
+                 f"{sv['context'] // 1024}K · chunk {sv['chunk']}{pieces} · MTP depth {sv['draft_depth']} · default sampling "
                  f"T {d['temperature']} · top_k {d['top_k']} · top_p {d['top_p']}")
 front.state = "ready"
 

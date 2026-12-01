@@ -132,7 +132,8 @@ reused):
 └──────────────────────────────────┴───────┴────────┴────────┴─────────┴─────────┴─────────┘
 ```
 
-- Prompts are read in 16,384-token chunks (3.3 s each at 128K); requests that are decoding run a round between chunks.
+- Prompts are read in 16,384-token chunks (3.3 s each at 128K); requests that are decoding run a round between chunks
+  (or between pieces of a chunk with `server.decode_chunk`).
 - Long-context recall ([checks/needle.py](checks/needle.py), 30 records a length): 30/30 up to 640K, the default window.
 
 ## What is checked
@@ -279,6 +280,7 @@ All settings and their defaults are in [`serve.toml`](serve.toml) (with comments
 | `server.context` | `655360` | Tokens a request (prompt + output); up to 1,048,576 (needs `model.yarn_factor` 4) |
 | `server.max_tokens` | `131072` | Reply tokens of a request that sends no `max_tokens` (0 = all the room left); a request's own value wins |
 | `server.chunk` | `16384` | Prompt rows a prefill step |
+| `server.decode_chunk` | `0` | While replies are written, read a prompt's chunks in pieces of this many rows (≥ 512) with a reply round between two (0 = whole chunks, the most throughput); the same output |
 | `server.kv_pool` | `true` | All requests' caches in one pool taken at start; false = `context` tokens a slot up front |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `15`, `0` | Memory left free on each machine after the pool; a cap on the pool (0 = all the room) |
 | `server.output_reserve` | `32768` | Output tokens a request is admitted with when `max_tokens` is larger or absent |
