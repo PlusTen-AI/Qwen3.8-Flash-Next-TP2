@@ -2,7 +2,8 @@
 only rank 0 runs the scheduler. Rank 0 sends each call (name, args) over one TCP connection on the CX7 link before
 making it itself; rank 1 replays the stream. Results are not sent back: both ranks compute the same logits and draw
 the same tokens (sampling keys depend only on seed and position), so rank 1 needs nothing from rank 0 but the calls.
-The link is opened before the engine loads: the ranks first compare their settings and sources (hello).
+The other way rank 1 sends only its memory reading every few seconds (report: rank 0's memory watch), outside the call
+stream. The link is opened before the engine loads: the ranks first compare their settings and sources (hello).
 Frames: 4-byte length + pickle (both ends are this file; rank 1 binds its CX7 address only)."""
 import os
 import pickle
@@ -70,13 +71,15 @@ def accept(bind, port):
 
 def hello(s, rank, digest):
     """Both ranks: compare digests (settings, patches, sources). A mismatch stops both with the differing parts.
-    Returns the link's reader (rank 1 keeps reading calls from it)."""
+    Returns the link's reader (rank 1 keeps reading calls from it; rank 0 rank 1's reports: watch())."""
     if rank == 0:
         _send(s, ("__hello__", digest))
-        r = _recv(s.makefile("rb"))
+        f = s.makefile("rb")
+        r = _recv(f)
         if r != ("__ok__",):
             qlog.fail("link", f"rank 1 runs with different {r[1] if r else 'settings (link closed)'} — "
                               "same repo and serve.local.toml on both nodes?")
+        return f
     else:
         f = s.makefile("rb")
         r = _recv(f)
@@ -97,17 +100,42 @@ def gone(msg):
     os._exit(1)
 
 
-def watch(s, closing, on_gone):
-    """Rank 0: rank 1 sends nothing after hello, so a read returns only when the link closes. Unless we are closing
-    it ourselves, call on_gone() (in this watcher thread)."""
+def watch(s, closing, on_gone, f=None, on_report=None):
+    """Rank 0: after hello rank 1 sends only its reports (report()), handed to on_report(value); otherwise a read ends
+    only when the link closes. Unless we are closing it ourselves, call on_gone() (in this watcher thread).
+    f: hello()'s reader (it may hold the first report already)."""
+    f = f or s.makefile("rb")
+
     def run():
-        try:
-            d = s.recv(1)
-        except OSError:
-            d = b""
+        why = "rank 1 is gone (link closed)"
+        while True:
+            try:
+                m = _recv(f)
+            except (OSError, EOFError, ValueError, pickle.UnpicklingError, struct.error):
+                m = None
+            if m is None:
+                break
+            if not (isinstance(m, tuple) and len(m) == 2 and m[0] == "__report__"):
+                why = "rank 1 sent unexpected data"
+                break
+            if on_report is not None:
+                on_report(m[1])
         if not closing.is_set():
-            on_gone("rank 1 is gone (link closed)" if not d else "rank 1 sent unexpected data")
+            on_gone(why)
     threading.Thread(target=run, daemon=True, name="link-watch").start()
+
+
+def report(s, read, every):
+    """Rank 1: send read() to rank 0 now and every `every` seconds (its only writes after hello) until the link closes
+    (the reader thread sees that and leaves)."""
+    def run():
+        while True:
+            try:
+                _send(s, ("__report__", read()))
+            except OSError:
+                return
+            time.sleep(every)
+    threading.Thread(target=run, daemon=True, name="link-report").start()
 
 
 def reader(f):

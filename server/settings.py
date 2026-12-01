@@ -118,6 +118,7 @@ def load(root=REPO, overrides=(), env=None):
             s[sec][k] = _typed(s[sec][k], raw, f"--set {o}")
         else:
             raise SettingsError(f"--set {o}: unknown setting {key}")
+    check_rows(s["server"])
     p = s["paths"]
     for k in ("weights", "work"):
         if p[k]:
@@ -125,6 +126,26 @@ def load(root=REPO, overrides=(), env=None):
     if p["worker_repo"]:
         p["worker_repo"] = os.path.expanduser(p["worker_repo"])
     return s
+
+
+LOGIT_ROWS = 64  # rows one engine step can return logits for (engine/tests/bind/engine.cpp: min(chunk, 64))
+MAX_DEPTH = 15   # drafts per round: the GDN verify records hold the last token + up to 15 drafts (gdn.h kGdnRecRows)
+
+
+def check_rows(sv):
+    """Settings the engine would stop on mid-serving: a round verifies every decoding slot's last token + drafts in one
+    step, slots × (draft_depth + 1) rows of logits (a full round reaches it only with every slot decoding at once)."""
+    for k in ("slots", "chunk"):
+        if sv[k] < 1:
+            raise SettingsError(f"server.{k} must be ≥ 1, got {sv[k]}")
+    d = sv["draft_depth"]
+    if not 1 <= d <= MAX_DEPTH:
+        raise SettingsError(f"server.draft_depth must be 1 … {MAX_DEPTH} (the engine's verify records), got {d}")
+    rows, cap = sv["slots"] * (d + 1), min(LOGIT_ROWS, sv["chunk"])
+    if rows > cap:
+        raise SettingsError(f"server.slots × (server.draft_depth + 1) = {sv['slots']} × {d + 1} = {rows} verify rows "
+                            f"> {cap} (the engine's logit rows per step: min(64, server.chunk)) — at most "
+                            f"{cap // (d + 1)} slots at depth {d}")
 
 
 def patches_env(s):

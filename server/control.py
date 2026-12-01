@@ -534,19 +534,86 @@ class Ctl:
             if st[r]:
                 kept.append(f"{self.node(r)}:{self.keep_logs(r, SERVE, 'serve')}")
                 self.sh(r, f"docker rm -f {SERVE} >/dev/null 2>&1")
-        left = []
+        left, mem = [], []
         for r in ranks:
-            c = self.sh(r, f"docker ps -aq --filter name=^{SERVE}$").stdout.split()
-            g = self.sh(r, "nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null").stdout
-            if c:
-                left.append(f"{self.node(r)} container")
-            if g.strip():
-                left.append(f"{self.node(r)} GPU processes: {' '.join(g.split())}")
+            x, free = self.leftovers(r)
+            left += [f"{self.node(r)} {y}" for y in x]
+            mem.append(f"{self.node(r)} {free}")
         if left:
             qlog.warn("stop", "left over: " + "; ".join(left))
         if not quiet:
-            qlog.ok("stop", ("both ranks down" if reach else "head down") + f" · nothing left over · logs {', '.join(kept)}"
+            qlog.ok("stop", ("both ranks down" if reach else "head down") + " · nothing left over (container, GPU, "
+                    f"processes, ports, /dev/shm, RDMA, checkpoint pages) · {' · '.join(mem)} · logs {', '.join(kept)}"
                     if kept and not left else ("nothing was running" if not kept else "down (see above)"))
+
+    # bytes of the checkpoint's shards in the page cache (mincore over a read-only mapping: nothing is read); any found
+    # are dropped (posix_fadvise DONTNEED, no root) → "before after"
+    LEFT = r"""
+import ctypes, ctypes.util, glob, os, sys
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+libc.mmap.restype = ctypes.c_void_p
+libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+PG = os.sysconf("SC_PAGE_SIZE")
+def resident(f):
+    n = os.path.getsize(f)
+    if not n:
+        return 0
+    fd = os.open(f, os.O_RDONLY)
+    try:
+        a = libc.mmap(None, n, 1, 1, fd, 0)  # PROT_READ, MAP_SHARED
+        if a in (None, ctypes.c_void_p(-1).value):
+            raise OSError(ctypes.get_errno(), f)
+        v = ctypes.create_string_buffer((n + PG - 1) // PG)
+        libc.mincore(a, n, v)
+        libc.munmap(a, n)
+        return sum(b & 1 for b in v.raw) * PG
+    finally:
+        os.close(fd)
+files = sorted(glob.glob(os.path.join(sys.argv[1], "*.safetensors")) +
+               glob.glob(os.path.join(sys.argv[1], "tensors", "*.safetensors")))
+before = sum(resident(f) for f in files)
+if before:
+    for f in files:
+        fd = os.open(f, os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+print(before, sum(resident(f) for f in files) if before else 0)
+"""
+
+    def leftovers(self, rank):
+        """What a stopped server could leave on a node: its container, GPU processes, this checkpoint's server process,
+        listening ports (HTTP, NCCL bootstrap, RDMA all-reduce, the vision tower's NCCL store; the command link on the
+        worker), NCCL / CUDA files in /dev/shm, user RDMA queue pairs, and the checkpoint's pages in the page cache (the
+        engine drops them after loading; any still cached are dropped here). → (problems, "N GiB available")"""
+        sv, cl = self.S["server"], self.S["cluster"]
+        ports = [sv["port"], cl["nccl_port"], cl["nccl_port"] + 1] if rank == 0 else [cl["link_port"]]
+        if rank == 0 and self.S["vision"]["enabled"]:
+            ports.append(cl["nccl_port"] + 2)
+        sport = " or ".join(f"sport = :{p}" for p in ports)
+        model = os.path.basename(self.S["paths"]["weights"].rstrip("/")).replace(".", "[.]")
+        probe = (f"echo c=$(docker ps -aq --filter name=^{SERVE}$ | wc -l); "
+                 "echo g=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null | wc -l); "
+                 f"echo p=$(pgrep -u $(id -u) -fc {q('[s]erver/main[.]py --model /models/' + model + '( |$)')}); "
+                 f"echo l=$(ss -ltnH '( {sport} )' 2>/dev/null | wc -l); "
+                 "echo s=$(find /dev/shm -maxdepth 1 -user $(id -u) \\( -name 'nccl*' -o -name 'cuda*' \\) 2>/dev/null | wc -l); "
+                 "echo q=$(rdma resource show qp 2>/dev/null | grep -c pid); "
+                 "echo m=$(awk '/MemAvailable/{printf \"%d\", $2/1048576}' /proc/meminfo)")
+        out = dict(x.split("=", 1) for x in self.sh(rank, probe, timeout=30).stdout.split() if "=" in x)
+        names = {"c": "container", "g": "GPU processes", "p": "server processes", "l": "listening ports",
+                 "s": "/dev/shm files", "q": "RDMA queue pairs"}
+        bad = [f"{v} {names[k]}" for k, v in out.items() if k in names and v.strip() not in ("0", "")]
+        pc = self.sh(rank, f"python3 -c {q(self.LEFT)} {q(self.S['paths']['weights'])}", timeout=120).stdout.split()
+        if len(pc) == 2:
+            b, a = (int(x) / 2**30 for x in pc)
+            if a > 0.05:
+                bad.append(f"checkpoint pages {a:.1f} GiB in the page cache")
+            elif b > 0.05:
+                qlog.info("stop", f"{self.node(rank)}: checkpoint pages {b:.1f} GiB were in the page cache — dropped")
+        else:
+            bad.append("page cache not measured")
+        return bad, f"{out.get('m', '?')} GiB available"
 
     def status(self):
         for r in (0, 1):

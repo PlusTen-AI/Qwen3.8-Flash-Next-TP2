@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.5 — 2026-12-01
+- Settings the engine would stop on are refused at start: `server.slots × (server.draft_depth + 1)` over 64 verify rows (e.g. 13 slots at depth 4), or `draft_depth` outside 1 … 15.
+- A long prompt or a large body no longer pauses the other streams: body parsing, template rendering and tokenization run in a worker thread, in arrival order.
+- `./stop.sh` also checks for a leftover server process, listening ports, `/dev/shm` files, RDMA queue pairs and checkpoint pages in the page cache (dropped if found), reported in one line.
+- Memory watch: while either node's MemAvailable is below `server.memory_floor_gib` (4), new requests wait (running ones go on); `/health` shows both nodes' memory and the KV pool.
+- `/metrics`: KV pool chunks (total, used, promised), MemAvailable per node, and accepted / verified drafts per draft position (vLLM's `spec_decode_num_accepted_tokens_per_pos`).
+
 ## 0.1.4 — 2026-11-29
 - A request that sends no `max_tokens` writes at most `server.max_tokens` (131,072 by default; 0 = all the room left, as before); a request's own value still wins.
 

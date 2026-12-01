@@ -30,6 +30,7 @@ import qlog  # noqa: E402
 
 import link  # noqa: E402
 import settings  # noqa: E402
+from memwatch import MEM_POLL_S, MemWatch, mem_available_gib  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
@@ -139,6 +140,7 @@ def close_engine(eng, who):
 if a.rank == 1:
     sock = link.accept(peer, cl["link_port"])
     calls = link.reader(link.hello(sock, 1, digest()))
+    link.report(sock, mem_available_gib, MEM_POLL_S)  # rank 0's memory watch
     eng = load_engine(1)
     eng.init(a.model, a.table, 1, head, sv["slots"], sv["context"], sv["chunk"], mtp=True, port=cl["nccl_port"],
              yarn_factor=float(md["yarn_factor"]), yarn_ramp=md["yarn_ramp"], checkpoints=sv["checkpoints"],
@@ -209,8 +211,8 @@ def on_signal():
 threading.Thread(target=on_signal, daemon=True, name="signals").start()
 
 sock = link.connect(peer, cl["link_port"])
-link.hello(sock, 0, digest())
-link.watch(sock, closing, peer_gone)
+mw = MemWatch(sv["memory_floor_gib"])  # both nodes' MemAvailable (rank 1's comes over the link)
+link.watch(sock, closing, peer_gone, link.hello(sock, 0, digest()), mw.peer)
 
 from chat import Chat  # noqa: E402
 from scheduler import Scheduler  # noqa: E402
@@ -239,6 +241,8 @@ sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], sv["draf
                   loop_guard=S["thinking"]["loop_guard"], im_start=chat.im_start, checkpoints=sv["checkpoints"],
                   kv=eng if sv["kv_pool"] else None, output_reserve=sv["output_reserve"],
                   tower_jobs=mf.jobs if mf else None)
+mw.attach(sched)
+mw.start()
 front.app = build(chat, sched, sv["served_name"], sv["context"], sched.depth, S["thinking"], sv["plain_specials"], mf,
                   default_max=sv["max_tokens"])
 d = chat.defaults

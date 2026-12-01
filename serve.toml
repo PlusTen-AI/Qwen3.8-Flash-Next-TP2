@@ -37,12 +37,13 @@ served_name = "Qwen/Qwen3.8-Flash-Next"
 host = "0.0.0.0"
 port = 8888
 slots = 8               # requests served at the same time
+# (a round verifies every decoding slot's last token + drafts in one step: slots × (draft_depth + 1) ≤ 64 rows)
 context = 655360        # tokens per request (prompt + output); up to 1,048,576 with model.yarn_factor 4
 # Reply tokens (thinking + answer) of a request that sends no max_tokens / max_completion_tokens; 0 = all the room
 # left in the context. A request's own value wins (cut to the room as vLLM does).
 max_tokens = 131072
 chunk = 16384           # prompt rows per prefill step
-draft_depth = 4         # MTP drafts per round
+draft_depth = 4         # MTP drafts per round (1 … 15)
 # Prefix checkpoints shared by all slots (≈ 55 MiB each): while a prompt is read, its state is kept at the start of its
 # last message, 1,024 tokens before its end and at its last chunk boundary, so a later prompt that shares the text but
 # differs after one of those points reads only the rest. With kv_pool their memory is free pool room (taken when one is
@@ -62,6 +63,10 @@ kv_pool = true
 memory_free_gib = 15
 kv_pool_gib = 0
 output_reserve = 32768
+# Both nodes' MemAvailable is read every 5 s (the pool above is sized by it: the driver takes page cache back for
+# CUDA memory); while either is below this, new requests wait (one [mem] line; /health says "low memory"); running
+# ones go on. 0 = only reported (/health, /metrics).
+memory_floor_gib = 4
 drain_seconds = 30      # ./stop.sh: how long running requests get to finish
 # Special-token text a client wrote (any added token's text, in every message incl. system, reasoning, tool-call
 # arguments and tool definitions) is encoded as ordinary text, so only the chat template's own markers are control

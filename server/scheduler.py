@@ -136,6 +136,7 @@ def _lcp(a, b):
 
 class Scheduler:
     """run() is the engine loop; call it on the thread that initialised the engine."""
+    mem = None  # memwatch.MemWatch (main.py): no new request is placed while its `low`; pool snapshots for /metrics
 
     def __init__(self, eng, eos, slots, ctx, chunk, depth, think_end=None, loop_guard=True, im_start=None,
                  checkpoints=0, kv=None, output_reserve=32768, tower_jobs=None):
@@ -153,7 +154,7 @@ class Scheduler:
         self.waiting, self.running = [], []
         # running totals (also read by /metrics from the HTTP thread: plain int updates, no lock needed)
         self.stats = {"requests": 0, "prompt": 0, "cached": 0, "out": 0, "drafts": 0, "draft_tokens": 0,
-                      "accepted": 0}
+                      "accepted": 0, "acc_pos": [0] * self.depth, "ver_pos": [0] * self.depth}  # …_pos: by draft
         # per (sequences, depth) of a round: [rounds, tokens out of spec_round, ms inside spec_round, ms from this round's
         # start to the next one's (only when no prefill chunk ran in between), rounds counted in that wall total]
         self.rstats = {}
@@ -200,7 +201,7 @@ class Scheduler:
     # ---- slot choice and prefix reuse -------------------------------------------------------------------------
     def _place(self, r):
         free = [s for s in self.slots if s.req is None]
-        if not free:
+        if not free or (self.mem is not None and self.mem.low):  # memory below server.memory_floor_gib: wait
             return False
         L = len(r.prompt)
         best, how, n = None, "reset", 0
@@ -682,6 +683,9 @@ class Scheduler:
         for r, kr, toks in zip(rs, ks, res):
             v = min(kr, r.pend)  # drafts this round verified (Engine::spec_round)
             st["draft_tokens"] += v
+            for i in range(v):  # per draft position (the accepted drafts are the first len(toks) − 1)
+                st["ver_pos"][i] += 1
+                st["acc_pos"][i] += i < len(toks) - 1
             r.verified += v
             r.pend = kr
             r.slot.hist += [r.last] + toks[:-1]  # kept verify rows: the old last token and the accepted drafts
@@ -744,8 +748,11 @@ class Scheduler:
     def run(self):
         """The engine loop. Returns after drain() once no request is left (or the deadline cut them)."""
         while True:
-            try:
-                block = not (self.waiting or self.running or self.draining or (self.jobs and self.jobs.head()))
+            if self.mem is not None:
+                self.mem.snap(self)
+            try:  # (requests waiting only for memory: idle too — the memory watch wakes the loop)
+                place = self.waiting and not (self.mem is not None and self.mem.low)
+                block = not (place or self.running or self.draining or (self.jobs and self.jobs.head()))
                 while True:
                     r = self.inbox.get(block=block, timeout=None)
                     if r is not None:  # None: a wake-up (drain)

@@ -2,12 +2,16 @@
 /health. Sampling: request value → generation_config default → OpenAI default (vLLM's priority). Streaming is SSE with
 reasoning_content / content / tool_calls deltas; `stream_options.include_usage` adds a usage chunk; usage carries
 prompt_tokens_details.cached_tokens (prefix reuse). A dropped client cancels its request. Parameters the engine does
-not implement (penalties, logprobs, n > 1, guided decoding) are refused with 400 rather than silently ignored."""
+not implement (penalties, logprobs, n > 1, guided decoding) are refused with 400 rather than silently ignored.
+A request's body parse, template render and tokenization run in one worker thread (prep), off the event loop, in the
+order the bodies arrived: a long prompt (or a large body of data: URLs) no longer stops the other streams meanwhile,
+and requests reach the scheduler in the same order as before."""
 import asyncio
 import hmac
 import json
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
@@ -86,6 +90,12 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
     quote = chat.quote if plain_specials else None
     enc = chat.encode_shielded if plain_specials else chat.encode
     app = FastAPI()
+    prep = ThreadPoolExecutor(1, thread_name_prefix="prep")  # one thread: first come, first through (and one user of
+    # the tokenizer's piece cache)
+
+    async def off(fn, *a):
+        """fn(*a) in the prep thread; the event loop serves the other requests meanwhile"""
+        return await asyncio.get_running_loop().run_in_executor(prep, fn, *a)
 
     def err(code, msg, param=None):
         """vLLM's error body: {"error": {message, type, param, code}}."""
@@ -223,12 +233,19 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
 
     @app.get("/health")
     async def health():
-        return {"status": "ok", "busy": sched.busy()}
+        out = {"status": "ok", "busy": sched.busy()}
+        mem = getattr(sched, "mem", None)  # memwatch: both nodes' memory and the KV pool (snapshots)
+        if mem is not None:
+            out.update(mem.health())
+            if mem.low:
+                out["status"] = "low memory"
+        return out
 
     @app.get("/metrics")
     async def metrics():
         """Prometheus text with vLLM's names for what the bench reads: requests running / waiting (disconnect check)
-        and the speculative-decoding counters (tokens per round = 1 + accepted / drafts)."""
+        and the speculative-decoding counters (tokens per round = 1 + accepted / drafts; also per draft position), the
+        KV pool's chunks and both nodes' MemAvailable."""
         run, wait = sched.counts()
         st, lab = sched.stats, f'{{model_name="{served}"}}'
         rows = [("gauge", "vllm:num_requests_running", run), ("gauge", "vllm:num_requests_waiting", wait),
@@ -240,6 +257,11 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
                 ("counter", "vllm:generation_tokens_total", st["out"]),
                 ("counter", "vllm:request_success_total", st["requests"])]
         txt = "".join(f"# TYPE {n.removesuffix('_total')} {t}\n{n}{lab} {v}\n" for t, n, v in rows)
+        ap, vp = list(st["acc_pos"]), list(st["ver_pos"])  # per draft position: accepted / verified
+        txt += "# TYPE vllm:spec_decode_num_accepted_tokens_per_pos counter\n" + "".join(
+            f'vllm:spec_decode_num_accepted_tokens_per_pos_total{{model_name="{served}",position="{i}"}} {v}\n'
+            for i, v in enumerate(ap))
+        txt += "".join(f'q38_spec_verified_per_pos_total{{position="{i}"}} {v}\n' for i, v in enumerate(vp))
         # rounds by (sequences, depth): count, tokens, ms inside spec_round, ms between round starts (and its count)
         for (B, k), v in sorted(dict(sched.rstats).items()):
             for name, x in zip(("rounds", "tokens", "engine_ms", "wall_ms", "wall_rounds"), v):
@@ -252,6 +274,8 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
             for c, m, age in ck:
                 txt += (f'q38_checkpoint_tokens{{slot="{i}",buffer="{c}"}} {m}\n'
                         f'q38_checkpoint_idle_seconds{{slot="{i}",buffer="{c}"}} {age:.1f}\n')
+        if getattr(sched, "mem", None) is not None:  # KV pool chunks (total / used / promised), MemAvailable per node
+            txt += sched.mem.metrics()
         return PlainTextResponse(txt)
 
     def card():
@@ -270,39 +294,75 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
     async def version():
         return {"version": settings.version(), "engine": "plus"}
 
+    def tokenize_ids(raw):
+        """(prep thread) /tokenize's body → (body, ids, media items)"""
+        b = json.loads(raw)
+        if "messages" not in b:
+            return b, chat.encode(str(b["prompt"])), None
+        thinking, level = thinking_mode(b)
+        kw = dict(b.get("chat_template_kwargs") or {}, enable_thinking=thinking)
+        if thinking:
+            kw["reasoning_effort"] = level
+        items = [] if media is not None else None
+        text = chat.render(normalize_messages(b["messages"], quote, items),
+                           tools=quote_tools(normalize_tools(b.get("tools")), quote) or normalize_tools(b.get("tools")),
+                           reasoning_effort=level or "none", kwargs=kw,
+                           add_generation_prompt=b.get("add_generation_prompt", True))
+        return b, enc(text), items
+
     @app.post("/tokenize")
     async def tokenize(req: Request):
         """vLLM's /tokenize: {prompt} or {messages, tools, chat_template_kwargs, add_generation_prompt} →
         {count, max_model_len, tokens, token_strs}."""
         try:
-            b = await req.json()
-            if "messages" in b:
-                thinking, level = thinking_mode(b)
-                kw = dict(b.get("chat_template_kwargs") or {}, enable_thinking=thinking)
-                if thinking:
-                    kw["reasoning_effort"] = level
-                items = [] if media is not None else None
-                text = chat.render(normalize_messages(b["messages"], quote, items),
-                                   tools=quote_tools(normalize_tools(b.get("tools")), quote) or normalize_tools(b.get("tools")),
-                                   reasoning_effort=level or "none", kwargs=kw,
-                                   add_generation_prompt=b.get("add_generation_prompt", True))
-                ids = enc(text)
-                if items:  # the prompt as the model gets it: each placeholder expanded (no vision tower)
-                    ids = await media.expand_only(items, ids)
-            else:
-                ids = chat.encode(str(b["prompt"]))
+            b, ids, items = await off(tokenize_ids, await req.body())
+            if items:  # the prompt as the model gets it: each placeholder expanded (no vision tower)
+                ids = await media.expand_only(items, ids)
         except (TemplateError, ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))
-        strs = [chat.tok.id_to_token(i) for i in ids] if b.get("return_token_strs") else None
+        strs = await off(lambda: [chat.tok.id_to_token(i) for i in ids]) if b.get("return_token_strs") else None
         return {"count": len(ids), "max_model_len": ctx, "tokens": ids, "token_strs": strs}
+
+    def detok(raw):
+        b = json.loads(raw)
+        return chat.tok.decode([int(x) for x in b["tokens"]], skip_special_tokens=False)
 
     @app.post("/detokenize")
     async def detokenize(req: Request):
         try:
-            b = await req.json()
-            return {"prompt": chat.tok.decode([int(x) for x in b["tokens"]], skip_special_tokens=False)}
+            return {"prompt": await off(detok, await req.body())}
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e))
+
+    def chat_prompt(raw, th):
+        """(prep thread) the body → its JSON → the template's text → the prompt's tokens and the forced call
+        opening → (body, thinking, level, tools, tool_choice, named, media items, prompt, force)"""
+        try:
+            b = json.loads(raw)
+        except ValueError as e:
+            raise ValueError(f"invalid JSON body: {e}") from None
+        th.append(time.time())
+        if "messages" not in b:
+            raise BadRequest("Field required: messages", "messages")
+        thinking, level = thinking_mode(b)
+        kw = dict(b.get("chat_template_kwargs") or {}, enable_thinking=thinking)
+        if thinking:
+            kw["reasoning_effort"] = level  # the decided level, whatever form it came in
+        tl = normalize_tools(b.get("tools"))
+        tc, named = tool_choice(b, tl)
+        items = [] if media is not None else None  # image_url / video_url parts, in order
+        text = chat.render(normalize_messages(b["messages"], quote, items), tools=quote_tools(tl, quote) or tl,
+                           reasoning_effort=level or "none",
+                           kwargs=kw)
+        th.append(time.time())
+        prompt = enc(text)
+        # tool_choice required / named: the reply starts with a call (vLLM: a grammar from the first token, or right
+        # after </think> when thinking) — here the call's opening tokens are forced there
+        # required: only the <tool_call> token (forcing "\n<function=" too splits the text where the model would
+        # not, and the names it then writes drift); named: the call's opening with the name
+        force = (chat.encode(f"<tool_call>\n<function={named}>\n") if tc == "named" else
+                 chat.encode("<tool_call>") if tc == "required" else None)
+        return b, thinking, level, tl, tc, named, items, prompt, force
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: Request):
@@ -310,36 +370,12 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
         raw = await req.body()
         th.append(time.time())
         try:
-            b = json.loads(raw)
-        except ValueError as e:
-            return err(400, f"invalid JSON body: {e}")
-        th.append(time.time())
-        try:
-            if "messages" not in b:
-                raise BadRequest("Field required: messages", "messages")
-            thinking, level = thinking_mode(b)
-            kw = dict(b.get("chat_template_kwargs") or {}, enable_thinking=thinking)
-            if thinking:
-                kw["reasoning_effort"] = level  # the decided level, whatever form it came in
-            tl = normalize_tools(b.get("tools"))
-            tc, named = tool_choice(b, tl)
-            items = [] if media is not None else None  # image_url / video_url parts, in order
-            text = chat.render(normalize_messages(b["messages"], quote, items), tools=quote_tools(tl, quote) or tl,
-                               reasoning_effort=level or "none",
-                               kwargs=kw)
-            th.append(time.time())
-            prompt = enc(text)
+            b, thinking, level, tl, tc, named, items, prompt, force = await off(chat_prompt, raw, th)
             mm = key = None
             if items:  # pixels, the vision tower, then each placeholder expanded and the mRoPE positions
                 prompt, key, mm, mstat = await media.prepare(items, prompt)
             n_prompt = len(prompt)
             th.append(time.time())
-            # tool_choice required / named: the reply starts with a call (vLLM: a grammar from the first token, or right
-            # after </think> when thinking) — here the call's opening tokens are forced there
-            # required: only the <tool_call> token (forcing "\n<function=" too splits the text where the model would
-            # not, and the names it then writes drift); named: the call's opening with the name
-            force = (chat.encode(f"<tool_call>\n<function={named}>\n") if tc == "named" else
-                     chat.encode("<tool_call>") if tc == "required" else None)
             if force and not thinking:
                 prompt = prompt + force
                 key = key + force if key is not None else None
@@ -462,12 +498,16 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
         return {"id": cid, "object": "chat.completion", "created": created, "model": served,
                 "choices": [{"index": 0, "message": msg, "finish_reason": fin}], "usage": usage(r, n)}
 
+    def completion_prompt(raw):
+        """(prep thread) the body → (body, the prompt's tokens)"""
+        b = json.loads(raw)
+        p = b["prompt"]
+        return b, list(p) if isinstance(p, list) and all(isinstance(x, int) for x in p) else chat.encode(str(p))
+
     @app.post("/v1/completions")
     async def completions(req: Request):
-        b = await req.json()
         try:
-            p = b["prompt"]
-            prompt = list(p) if isinstance(p, list) and all(isinstance(x, int) for x in p) else chat.encode(str(p))
+            b, prompt = await off(completion_prompt, await req.body())
             r, q = submit(prompt, b, "completion")
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))

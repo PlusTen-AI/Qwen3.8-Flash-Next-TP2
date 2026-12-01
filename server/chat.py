@@ -317,7 +317,9 @@ class Chat:
         if hit is not None:
             self._cache.move_to_end(s)
             return hit
-        ids = array.array("i", self.tok.encode(s, add_special_tokens=False).ids)  # 4 B per id
+        # encode_batch of one = encode (the same call per input), but it lets go of the GIL while it runs (encode holds
+        # it): a long prompt tokenized in the HTTP front's prep thread does not stop the event loop's streams
+        ids = array.array("i", self.tok.encode_batch([s], add_special_tokens=False)[0].ids)  # 4 B per id
         self._cache[s] = ids
         self._cache_chars += len(s)
         while self._cache_chars > max_chars and len(self._cache) > 1:
