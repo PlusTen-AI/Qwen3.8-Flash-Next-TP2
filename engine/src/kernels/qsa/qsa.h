@@ -77,6 +77,24 @@ struct QsaCache {
 // is sized for the whole window. A selection CTA that sees more blocks than it was sized for traps.
 void qsa_core(const QsaW& w, const bf16* qkv, const int* pos, bf16* attn, QsaCache* const* caches, const int* seq_start,
               int B, int M, int* sel_out, cudaStream_t s, int max_pos = -1, const int* rp = nullptr);
+// P024 qsa_split_select (TP2 prefill calls, M > 64): qsa_core in two parts around an exchange the caller runs.
+// qsa_split_select: k_prepare over all M rows, the selection of this rank's share only (rank 0 rows [0, M/2), rank 1
+// [M/2, M); the same indexer kernels as qsa_core) and those rows' selected blocks in compact form at x.mine (512 per
+// row, ascending; 16-bit, or 32-bit when the call sees > 65,536 blocks). The caller all-gathers x.bytes per rank from
+// x.mine into x.all (rank 0's share, then rank 1's: a byte copy); qsa_split_attn then writes the other share's sel rows
+// from x.all (the indexer's format) and runs the attention over all rows. The indexer's inputs are replicated, so the
+// output, the caches and sel_out are bitwise qsa_core's. Same arguments as qsa_core (rank: this rank).
+struct QsaX {
+  void* mine = nullptr;  // this rank's share (x.bytes)
+  void* all = nullptr;   // [2 × x.bytes]: rank 0's share ‖ rank 1's share
+  size_t bytes = 0;      // one share: ⌈M/2⌉ rows × 512 entries
+  bool wide = false;     // 32-bit entries
+};
+QsaX qsa_split_select(const QsaW& w, const bf16* qkv, const int* pos, QsaCache* const* caches, const int* seq_start,
+                      int B, int M, int rank, int* sel_out, cudaStream_t s, int max_pos = -1, const int* rp = nullptr);
+void qsa_split_attn(const bf16* qkv, const int* pos, bf16* attn, QsaCache* const* caches, const int* seq_start, int B,
+                    int M, int rank, const QsaX& x, int* sel_out, cudaStream_t s);
+
 // Only qsa_core's cache writes for these rows (k_prepare: K‖V, raw indexer keys, completed compressed keys) — no
 // attention. A later qsa_core over some of the rows writes the same cache values again (P023 mtp_last_rows).
 void qsa_prepare(const QsaW& w, const bf16* qkv, const int* pos, QsaCache* const* caches, const int* seq_start, int B,

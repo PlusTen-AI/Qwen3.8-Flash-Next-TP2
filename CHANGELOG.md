@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.6 — 2026-12-01
+- Long prompts read faster: at long context each node runs the QSA indexer (the top-512 block selection) for half of a prefill call's rows and the two halves' block lists are exchanged (P024, calls of ≥ 1,024 rows from position 65,536); the same output bits — a 16,384-row chunk at 512K 3,607 → 3,445 ms (−4.5 %), at 128K 3,296 → 3,277 ms.
+
 ## 0.1.5 — 2026-12-01
 - Settings the engine would stop on are refused at start: `server.slots × (server.draft_depth + 1)` over 128 verify rows, `server.slots` over 16, or `draft_depth` outside 1 … 15.
 - Up to 16 slots at the default draft depth 4 (was 12; the default stays 8): a round's verify step takes up to 128 rows (was 64) — above 64 it runs the prefill kernels, every sequence's logits bitwise as verified alone; the logits buffers take ~0.18 GiB more on each node (the KV pool that much less).

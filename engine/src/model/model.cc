@@ -732,6 +732,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
         else run(p.r0, p.n, p.seq);
       }
   };
+  // P024: prefill calls of ≥ kP24Rows rows reaching position kP24Pos split the QSA selection between the ranks. Only
+  // with the RDMA all-reduce: its exchange is an NCCL call on s_, which must not run beside NCCL all-reduces on cs_.
+  constexpr int kP24Rows = 1024, kP24Pos = 65536;
+  const bool p24 = patch::on(patch::qsa_split_select) && rdma_ && patch::on(patch::rdma_ar);
   nmark_ = 0;
   auto enqueue = [&] {
   qlog::where_layer() = -1;
@@ -762,8 +766,18 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       lin_forward(l.q.qkv, R2(u_, o, kHidden), R2(t0_, o, l.q.qkv.n), n, s_);
       mark("proj");
       if (taps && !d_sel_) d_sel_ = dalloc<int>(size_t(c_.logit_rows) * kSelCols);
-      qsa_core(l.q, R2(t0_, o, l.q.qkv.n), d_pos_ + o, R2(t2_, o, 3072), l.d_qp, ln.seq, ln.B, n, taps ? d_sel_ : nullptr,
-               s_, *std::max_element(pos.begin() + o, pos.begin() + o + n), rp ? rp + size_t(o) * 6 : nullptr);
+      const int mp = *std::max_element(pos.begin() + o, pos.begin() + o + n);
+      const bf16* qkv = R2(t0_, o, l.q.qkv.n);
+      int* so = taps ? d_sel_ : nullptr;
+      const int* rpo = rp ? rp + size_t(o) * 6 : nullptr;
+      if (p24 && n >= kP24Rows && mp >= kP24Pos) {  // P024: this rank selects half the rows, the lists all-gathered
+        const QsaX x = qsa_split_select(l.q, qkv, d_pos_ + o, l.d_qp, ln.seq, ln.B, n, c_.rank, so, s_, mp, rpo);
+        if (x.wide) comm_->all_gather_f32(static_cast<const float*>(x.mine), static_cast<float*>(x.all), x.bytes / 4, s_);
+        else comm_->all_gather_bf16(static_cast<const bf16*>(x.mine), static_cast<bf16*>(x.all), x.bytes / 2, s_);
+        qsa_split_attn(qkv, d_pos_ + o, R2(t2_, o, 3072), l.d_qp, ln.seq, ln.B, n, c_.rank, x, so, s_);
+      } else {
+        qsa_core(l.q, qkv, d_pos_ + o, R2(t2_, o, 3072), l.d_qp, ln.seq, ln.B, n, so, s_, mp, rpo);
+      }
       mark("qsa");
       // tap "sel.<i>": the selected token positions [n, 2052] int32 (stored in bf16 pairs; count in the last column)
       if (taps) tap_copy("sel." + std::to_string(i), reinterpret_cast<const bf16*>(d_sel_), size_t(n) * kSelCols * 2);

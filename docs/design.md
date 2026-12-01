@@ -51,8 +51,9 @@ inputs match the reference's. `engine/src/model/model.cc` is the step, `engine/s
 - **GDN** (36 layers): in_proj_qkv and the conv split by heads in each segment (8 of 16 k-heads, 24 of 48 v-heads);
   z / b / a, A_log and dt_bias likewise; out_proj in-split → bf16 all-reduce. Each rank keeps its heads' state.
 - **QSA** (12 layers): q (12 of 24 heads, with their gates) and k / v (1 of 2 KV heads) split; the indexer's
-  projection and norms replicated, so both ranks select the same blocks; o_proj in-split → all-reduce. Each rank caches
-  its KV head's K ‖ V and a whole copy of the indexer keys.
+  projection and norms replicated, so both ranks select the same blocks (long prefill calls: each rank selects half the
+  rows and the block lists are exchanged, P024); o_proj in-split → all-reduce. Each rank caches its KV head's K ‖ V and
+  a whole copy of the indexer keys.
 - **MoE** (48 layers): router replicated; every routed expert's intermediate halved (320 of 640 a rank: gate / up
   rows, down columns — each rank reads half of each selected expert), the shared expert likewise, its gate replicated;
   one bf16 all-reduce of `routed + shared`.

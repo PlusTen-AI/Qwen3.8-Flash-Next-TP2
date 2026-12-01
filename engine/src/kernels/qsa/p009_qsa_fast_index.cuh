@@ -679,12 +679,13 @@ void p9_cscore(const P9Args& a, cudaStream_t s) {
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_cscore<kWide>, a));
 }
 
-void p9_indexer(const bf16* qi, const int* pos, const int* seq_start, QsaCache* const* caches, int B, int M, int* sel,
-                const Tier& t, cudaStream_t s) {
+// Rows [r0, r1) of the call (P024: one rank's share; else all rows).
+void p9_indexer(const bf16* qi, const int* pos, const int* seq_start, QsaCache* const* caches, int B, int r0, int r1,
+                int* sel, const Tier& t, cudaStream_t s) {
   P9Args a{qi, pos, seq_start, caches, B, 0, 0, 1, g_p9.tau, g_p9.cs, g_p9.cj, g_p9.cnt, g_p9.fb, g_p9.scratch, sel,
            g_stride, t.W};
-  for (int ra = 0; ra < M; ra += g_p9.sub) {
-    a.ra = ra, a.rb = std::min(M, ra + g_p9.sub), a.reset = ra == 0;
+  for (int ra = r0; ra < r1; ra += g_p9.sub) {
+    a.ra = ra, a.rb = std::min(r1, ra + g_p9.sub), a.reset = ra == r0;
     launch(k_tau, cdiv(a.rb - a.ra, kP9TR), 128, s, a);
     if (t.wide) {
       p9_cscore<true>(a, s);
