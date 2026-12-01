@@ -4,6 +4,7 @@ One line per change. The newest heading is the engine's version (shown on the se
 
 ## 0.1.6 — 2026-12-01
 - Decode rounds (P201 step_graph, P380 dec_pdl, P383 graph_split, on by default): the verify step and the MTP head passes run from CUDA graphs (one per shape, the verify graph in two parts so its launch hides under the GPU), their host inputs go as one copy per array and a round's per-sequence copies as one kernel (was ~200 small copies a round), a round waits on the host only for the accept and the drafts, and the step's remaining plain launches (decode linears, GDN core, small all-reduces, the head's small kernels) start as programmatic dependents — a round at 8K, depth 4: 35.8 → 33.6 ms alone, 59.1 → 57.9 ms four at once; the same output, bit for bit.
+- Long prompts read faster: at long context each node runs the QSA indexer (the top-512 block selection) for half of a prefill call's rows and the two halves' block lists are exchanged (P024, calls of ≥ 1,024 rows from position 65,536); the same output bits — a 16,384-row chunk at 512K 3,607 → 3,445 ms (−4.5 %), at 128K 3,296 → 3,277 ms.
 
 ## 0.1.5 — 2026-12-01
 - Settings the engine would stop on are refused at start: `server.slots × (server.draft_depth + 1)` over 128 verify rows, `server.slots` over 16, or `draft_depth` outside 1 … 15.

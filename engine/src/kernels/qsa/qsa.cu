@@ -19,7 +19,9 @@
 // Prefill path (M > 64, qsa_prefill.cu): k_pscore (indexer GEMM) → k_select<true> per 1,024-row sub-chunk, then
 //   k_pattn (k_attn's tile math + k_merge's merge per row, on chip). P009 qsa_fast_index (p009_qsa_fast_index.cuh)
 //   replaces the indexer part for calls of ≥ 512 rows: per-row threshold from sampled keys, GEMM keeping only scores
-//   ≥ it, exact top-512 over those.
+//   ≥ it, exact top-512 over those. P024 qsa_split_select (p024_qsa_split_select.cuh): in TP2 prefill calls each rank
+//   selects half the rows (qsa_split_select), the caller all-gathers the compact block lists, qsa_split_attn expands the
+//   other half and runs k_pattn over all rows.
 // Every value a row produces depends only on that row and the caches (fixed reduction orders, no float atomics), so
 // results are bitwise independent of M, B, the path and of how a sequence's rows are split over calls. Kernels are
 // launched with programmatic dependent launch (each waits for its predecessor in griddepcontrol.wait).
@@ -711,6 +713,30 @@ void pscore_reserve(int rows) {  // base prefill indexer's score buffer (grow-on
   g_ws.pscore_rows = rows;
 }
 
+// Prefill indexer over rows [r0, r1) of a call of M rows → their sel rows: P009 for ≥ kP9MinRows rows when on, else
+// k_pscore → k_select<true> per kPfRows sub-chunk.
+void prefill_select(const int* pos, const int* seq_start, QsaCache* const* caches, int B, int M, int r0, int r1,
+                    int* sel, const Tier& t, cudaStream_t s) {
+  if (r1 - r0 >= kP9MinRows && patch::on(patch::qsa_fast_index)) {  // P009: same selection, candidate scores only
+    p9_reserve(M);  // no-op once reserved (a patch switched on in a test)
+    p9_indexer(g_ws.qi, pos, seq_start, caches, B, r0, r1, sel, t, s);
+    return;
+  }
+  pscore_reserve(std::min(r1 - r0, kPfRows));  // no-op once reserved (a patch switched off in a test)
+  for (int ra = r0; ra < r1; ra += kPfRows) {
+    const int rb = std::min(r1, ra + kPfRows);
+    qsa_dev::pscore(qsa_dev::PScoreArgs{g_ws.qi, pos, seq_start, caches, B, ra, rb, g_ws.pscore, g_stride, t.wide}, s);
+    const int* nohist = nullptr;
+    if (!t.wide)
+      launch(k_select<true, false>, rb - ra, kSelT, s, pos, g_ws.pscore, nohist, sel, ra, g_stride, t.W);
+    else
+      launch_smem(k_select<true, true>, rb - ra, kSelT, sel_smem(t.W), s, pos, g_ws.pscore, nohist, sel, ra, g_stride,
+                  t.W);
+  }
+}
+
+#include "kernels/qsa/p024_qsa_split_select.cuh"  // P024 qsa_split_select: each rank selects half the rows (TP2)
+
 // RoPE parameters → table kernel parameters. vLLM _yarn_find_correction_dim / _range in Python doubles (beta_fast 32,
 // beta_slow 1, floor / ceil, clamp to [0, 63]); _yarn_linear_ramp_mask divides by (hi − lo) (+ 0.001 if equal), which
 // torch on the GPU runs as a multiply by the fp32 reciprocal; mscale = yarn_get_mscale(factor) · attn_factor 1.
@@ -769,6 +795,7 @@ void qsa_reserve(int M) {
     } else {
       pscore_reserve(kPfRows);
     }
+    if (patch::on(patch::qsa_split_select)) p24_reserve(M);  // P024: compact selection rows of a share, both shares
   }
   qsa_dev::pattn_init();  // prefill attention
   p21_init();             // P021 decode attention
@@ -875,22 +902,8 @@ void qsa_core(const QsaW& w, const bf16* qkv, const int* pos, bf16* attn, QsaCac
       launch(k_attn, dim3(kMaxTiles, M), kAT, s, AttnArgs{g_ws.q, sel, seq_start, caches, B, g_ws.po, g_ws.plse});
       launch(k_merge, dim3(kQH * 4, M), 256, s, sel, g_ws.po, g_ws.plse, qkv, attn);
     }
-  } else if (M >= kP9MinRows && patch::on(patch::qsa_fast_index)) {  // P009: same selection, candidate scores only
-    p9_reserve(M);  // no-op once reserved (a patch switched on in a test)
-    p9_indexer(g_ws.qi, pos, seq_start, caches, B, M, sel, t, s);
-    qsa_dev::pattn(qsa_dev::PAttnArgs{g_ws.q, qkv, sel, seq_start, caches, B, attn}, M, s);
   } else {  // prefill path (qsa_prefill.cu): same per-row values, row-tiled kernels
-    pscore_reserve(std::min(M, kPfRows));  // no-op once reserved (a patch switched off in a test)
-    for (int ra = 0; ra < M; ra += kPfRows) {
-      const int rb = std::min(M, ra + kPfRows);
-      qsa_dev::pscore(qsa_dev::PScoreArgs{g_ws.qi, pos, seq_start, caches, B, ra, rb, g_ws.pscore, g_stride, t.wide}, s);
-      const int* nohist = nullptr;
-      if (!t.wide)
-        launch(k_select<true, false>, rb - ra, kSelT, s, pos, g_ws.pscore, nohist, sel, ra, g_stride, t.W);
-      else
-        launch_smem(k_select<true, true>, rb - ra, kSelT, sel_smem(t.W), s, pos, g_ws.pscore, nohist, sel, ra,
-                    g_stride, t.W);
-    }
+    prefill_select(pos, seq_start, caches, B, M, 0, M, sel, t, s);
     qsa_dev::pattn(qsa_dev::PAttnArgs{g_ws.q, qkv, sel, seq_start, caches, B, attn}, M, s);
   }
   CUDA_CHECK(cudaGetLastError());
@@ -898,6 +911,37 @@ void qsa_core(const QsaW& w, const bf16* qkv, const int* pos, bf16* attn, QsaCac
 
 bool qsa_core_cluster(int M, int B, int max_pos) {
   return M <= kDecRows && patch::on(patch::qsa_decode_attn) && !p21_base(M, B, max_pos);
+}
+
+QsaX qsa_split_select(const QsaW& w, const bf16* qkv, const int* pos, QsaCache* const* caches, const int* seq_start,
+                      int B, int M, int rank, int* sel_out, cudaStream_t s, int max_pos, const int* rp) {
+  if (M <= kDecRows) qlog::fail("qsa", "split selection: %d rows (prefill calls only)", M);
+  qsa_reserve(M);
+  if (max_pos >= g_rcfg.rows) qlog::fail("qsa", "position %d ≥ RoPE table rows %d (the window)", max_pos, g_rcfg.rows);
+  int* sel = sel_out ? sel_out : g_ws.sel;
+  const Tier t = tier_of(max_pos, s);
+  launch(k_prepare, M, 576, s,
+         PrepArgs{qkv, w.rope, w.q_norm, w.k_norm, w.iq_norm, w.ik_norm, pos, seq_start, rp, caches, B, g_ws.q, g_ws.qi,
+                  nullptr});
+  const int h = M / 2, r0 = rank ? h : 0, r1 = rank ? M : h;
+  prefill_select(pos, seq_start, caches, B, M, r0, r1, sel, t, s);
+  p24_reserve(M);  // no-op once reserved
+  const int* csel = sel;
+  if (t.wide) launch(k_p24_pack<uint32_t>, r1 - r0, kP24T, s, pos, csel, static_cast<uint32_t*>(g_p24.mine), r0);
+  else launch(k_p24_pack<uint16_t>, r1 - r0, kP24T, s, pos, csel, static_cast<uint16_t*>(g_p24.mine), r0);
+  CUDA_CHECK(cudaGetLastError());
+  return QsaX{g_p24.mine, g_p24.all, size_t(M - h) * kBudget * (t.wide ? 4 : 2), t.wide};
+}
+
+void qsa_split_attn(const bf16* qkv, const int* pos, bf16* attn, QsaCache* const* caches, const int* seq_start, int B,
+                    int M, int rank, const QsaX& x, int* sel_out, cudaStream_t s) {
+  int* sel = sel_out ? sel_out : g_ws.sel;
+  const int h = M / 2, o0 = rank ? 0 : h, o1 = rank ? h : M;
+  const unsigned char* src = static_cast<const unsigned char*>(x.all) + size_t(1 - rank) * x.bytes;  // other share
+  if (x.wide) launch(k_p24_expand<uint32_t>, o1 - o0, kP24T, s, pos, reinterpret_cast<const uint32_t*>(src), sel, o0);
+  else launch(k_p24_expand<uint16_t>, o1 - o0, kP24T, s, pos, reinterpret_cast<const uint16_t*>(src), sel, o0);
+  qsa_dev::pattn(qsa_dev::PAttnArgs{g_ws.q, qkv, sel, seq_start, caches, B, attn}, M, s);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void qsa_decode_attn_stage(int variant, const bf16* q, const bf16* qkv, const int* sel, QsaCache* const* caches,

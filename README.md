@@ -392,7 +392,7 @@ name both, a picture sent again to be reused from the cache and another picture 
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 25 numbered patches, one line each, all on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 26 numbered patches, one line each, all on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the MTP ones (6, 16) change only the drafts or how many are
 kept, never the output distribution.
@@ -400,7 +400,7 @@ kept, never the output distribution.
 | Patches | What they do |
 | --- | --- |
 | 1, 2, 8 | Every bf16 all-reduce over two-rail RDMA; in prefill, all-reduces hidden under the other half's compute |
-| 3–5, 9, 10 | Prefill: HC combine fused into the down pass, faster large GEMM tiles, a shorter GDN recurrence path, the QSA indexer's exact top-512 without a full score buffer, faster MoE down stores |
+| 3–5, 9, 10, 24 | Prefill: HC combine fused into the down pass, faster large GEMM tiles, a shorter GDN recurrence path, the QSA indexer's exact top-512 without a full score buffer (at long context each rank selects half the rows), faster MoE down stores |
 | 6, 16, 20, 23 | MTP: drafts read a quantized copy of lm_head, block verification, the GDN commit inside the next verify step, head passes on the last row only |
 | 11 | The prompt's last token rides in its last prefill chunk (the snapshot is taken inside the step) |
 | 12–14, 17 | Decode: lossless 12-bit copies of bf16 weights (HC, linears, router) and a 4-bit copy of the experts' scales |
