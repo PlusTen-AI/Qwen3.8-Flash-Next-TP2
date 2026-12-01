@@ -55,7 +55,7 @@ slot's history holds nothing past the reply's end. Not while thinking runs under
 close the thinking at a round's end, so rounds of another length would close it at another token. Greedy requests then
 get the same tokens with copy rounds as without (row by row the target's argmax); sampled ones the same distribution,
 but not the same text as without them (an MTP round's sampled tokens depend on its drafts), and a seeded sampled
-request then gives another text alone (copy rounds) than in a batch — hence off by default."""
+request may give another text alone (copy rounds) than in a batch, as in the other engines (on by default)."""
 import collections
 import os
 import queue

@@ -128,6 +128,7 @@ def load(root=REPO, overrides=(), env=None):
     return s
 
 
+MAX_SLOTS = 16  # requests decoding at once (a 16-sequence verify step = each sequence alone, bitwise: spec_check --cases wide)
 LOGIT_ROWS = 128  # rows one engine step can return logits for (engine/tests/bind/engine.cpp: min(chunk, 128));
                   # 16 slots at depth 4 = 80 rows
 MAX_DEPTH = 15   # drafts per round: the GDN verify records hold the last token + up to 15 drafts (gdn.h kGdnRecRows)
@@ -139,6 +140,8 @@ def check_rows(sv):
     for k in ("slots", "chunk"):
         if sv[k] < 1:
             raise SettingsError(f"server.{k} must be ≥ 1, got {sv[k]}")
+    if sv["slots"] > MAX_SLOTS:
+        raise SettingsError(f"server.slots must be 1 … {MAX_SLOTS} (checked up to {MAX_SLOTS} at once), got {sv['slots']}")
     d = sv["draft_depth"]
     if not 1 <= d <= MAX_DEPTH:
         raise SettingsError(f"server.draft_depth must be 1 … {MAX_DEPTH} (the engine's verify records), got {d}")

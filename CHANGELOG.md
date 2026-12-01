@@ -3,7 +3,7 @@
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
 ## 0.1.5 — 2026-12-01
-- Settings the engine would stop on are refused at start: `server.slots × (server.draft_depth + 1)` over 128 verify rows (e.g. 26 slots at depth 4), or `draft_depth` outside 1 … 15.
+- Settings the engine would stop on are refused at start: `server.slots × (server.draft_depth + 1)` over 128 verify rows, `server.slots` over 16, or `draft_depth` outside 1 … 15.
 - Up to 16 slots at the default draft depth 4 (was 12; the default stays 8): a round's verify step takes up to 128 rows (was 64) — above 64 it runs the prefill kernels, every sequence's logits bitwise as verified alone; the logits buffers take ~0.18 GiB more on each node (the KV pool that much less).
 - A long prompt or a large body no longer pauses the other streams: body parsing, template rendering and tokenization run in a worker thread, in arrival order.
 - `./stop.sh` also checks for a leftover server process, listening ports, `/dev/shm` files, RDMA queue pairs and checkpoint pages in the page cache (dropped if found), reported in one line.
