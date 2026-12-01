@@ -32,15 +32,18 @@ ap.add_argument("--rounds", type=int, default=8)
 ap.add_argument("--warm", type=int, default=8)
 ap.add_argument("--depth", type=int, default=4)
 ap.add_argument("--chunk", type=int, default=2048)
-ap.add_argument("--prompt", default="golden", help="golden: the golden long prompt repeated (all slots alike); bench: the "
-                "bench-like document question (model README + chat template, thinking on), a different nonce per slot")
+GOLD = "/work/results/raw/dump/20261111-1632/tokens.json"  # removed 2026-11-24: bench is then the default
+ap.add_argument("--prompt", default="golden" if os.path.exists(GOLD) else "bench", help="golden: the golden long prompt "
+                "repeated (all slots alike); bench: the bench-like document question (model README + chat template, "
+                "thinking on), a different nonce per slot")
 a = ap.parse_args()
 OUT = "/work/results/tests/strace"
 os.makedirs(OUT, exist_ok=True)
 eng = ext.load("engine", ext.engine_sources(), log=f"{OUT}/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 kt = ext.load("ktrace", [], log=f"{OUT}/build{a.rank}.log", ldflags=["-lcupti"])
-gold = json.load(open("/work/results/raw/dump/20261111-1632/tokens.json"))["long"]["prompt_ids"]
-toks = (gold * (a.ctx // len(gold) + 1))[:a.ctx]
+if a.prompt == "golden":
+    gold = json.load(open(GOLD))["long"]["prompt_ids"]
+    toks = (gold * (a.ctx // len(gold) + 1))[:a.ctx]
 if a.prompt == "bench":  # as server/bench_lite.py: nonce + document cut to ≈ ctx tokens + one question, thinking on
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "server"))
     from chat import Chat  # noqa: E402
@@ -123,10 +126,15 @@ for B in bs:
     per_name = defaultdict(lambda: [0, 0.0, 0.0])  # calls, busy, idle before
     hc_seq = []  # (family, dur, gap) of HC kernels in order
     last_end = recs[0][1] if recs else 0
+    gaps = [[0, 0.0], [0, 0.0], [0, 0.0]]  # idle gaps < 4 µs (launch), 4–20 µs, ≥ 20 µs (host round trips): count, µs
     for name, s0, e0, st, gx, gy, gz in recs:
         f = family(dm[name])
         d = (e0 - s0) / 1e3
         gap = max(0.0, (s0 - last_end) / 1e3)
+        if gap > 0:
+            gb = gaps[0 if gap < 4 else 1 if gap < 20 else 2]
+            gb[0] += 1
+            gb[1] += gap
         busy[f] += d
         idle[f] += gap
         calls[f] += 1
@@ -143,6 +151,8 @@ for B in bs:
     say(qlog.ok, f"strace B={B}", f"round wall {wall:.2f} ms · GPU span {span:.2f} ms · "
                                  f"kernel busy total {tot_b:.2f} ms · idle between kernels {tot_i:.2f} ms "
                                  f"({len(recs) // R} kernels/round)")
+    say(qlog.info, f"strace B={B} idle gaps", " · ".join(
+        f"{w} {g[1] / R / 1e3:.2f} ms ({g[0] // R}/round)" for w, g in zip(("<4 µs", "4–20 µs", "≥20 µs"), gaps)))
     fam = sorted(busy, key=lambda f: -busy[f])
     say(qlog.info, f"strace B={B} kinds", " · ".join(
         f"{f} {busy[f] / R / 1e3:.2f}+{idle[f] / R / 1e3:.2f} idle ({calls[f] // R})" for f in fam))
