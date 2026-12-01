@@ -77,6 +77,9 @@ struct QsaCache {
 // is sized for the whole window. A selection CTA that sees more blocks than it was sized for traps.
 void qsa_core(const QsaW& w, const bf16* qkv, const int* pos, bf16* attn, QsaCache* const* caches, const int* seq_start,
               int B, int M, int* sel_out, cudaStream_t s, int max_pos = -1, const int* rp = nullptr);
+// The launch choice qsa_core makes from its max_pos hint for a call of M rows over B sequences (P021's cluster kernel
+// or k_attn + k_merge) — part of a CUDA-graph key (P201): a graph keeps the kernels of its capture.
+bool qsa_core_cluster(int M, int B, int max_pos);
 // Only qsa_core's cache writes for these rows (k_prepare: K‖V, raw indexer keys, completed compressed keys) — no
 // attention. A later qsa_core over some of the rows writes the same cache values again (P023 mtp_last_rows).
 void qsa_prepare(const QsaW& w, const bf16* qkv, const int* pos, QsaCache* const* caches, const int* seq_start, int B,

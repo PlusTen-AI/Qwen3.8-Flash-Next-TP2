@@ -896,6 +896,10 @@ void qsa_core(const QsaW& w, const bf16* qkv, const int* pos, bf16* attn, QsaCac
   CUDA_CHECK(cudaGetLastError());
 }
 
+bool qsa_core_cluster(int M, int B, int max_pos) {
+  return M <= kDecRows && patch::on(patch::qsa_decode_attn) && !p21_base(M, B, max_pos);
+}
+
 void qsa_decode_attn_stage(int variant, const bf16* q, const bf16* qkv, const int* sel, QsaCache* const* caches,
                            const int* seq_start, int B, int M, bf16* attn, cudaStream_t s, int max_pos) {
   if (M <= 0 || M > kDecRows) qlog::fail("qsa", "decode attention stage: M %d", M);

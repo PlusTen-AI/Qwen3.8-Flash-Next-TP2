@@ -61,7 +61,7 @@ void Engine::mtp_upload() {
   if (m->q.qkv.n != 7296 || m->q.o.k != 3072 || m->sh_gu.n != kSharedInter || m->sh_dn.k != kSharedInter / 2)
     qlog::fail("mtp", "projection shapes qkv %d · o.k %d · shared %d/%d", m->q.qkv.n, m->q.o.k, m->sh_gu.n, m->sh_dn.k);
   m->d_qc = dalloc<QsaCache>(c_.slots);
-  m->d_qp = dalloc<QsaCache*>(c_.max_rows);
+  m->d_qp = reinterpret_cast<QsaCache**>(pblk_ + size_t(c_.slots) * (2 + 3 * kLayers));  // (model.h pblk_)
   for (int s = 0; s < c_.slots; s++) {
     QsaCache qc;  // with the shared pool: address ranges from kv_pool_init
     qc.cap = c_.ctx;
@@ -78,10 +78,9 @@ void Engine::mtp_upload() {
   int ngdn = 0;
   for (auto& l : L_)
     if (!l->qsa) {
-      l->d_rec = dalloc<GdnRec>(size_t(2) * c_.slots);
-      l->d_rp = dalloc<GdnRec*>(c_.max_rows), l->d_pp = dalloc<GdnRec*>(c_.max_rows), ngdn++;
+      l->d_rec = dalloc<GdnRec>(size_t(2) * c_.slots);  // (d_rp / d_pp: the per-step pointer block, model.h pblk_)
+      ngdn++;
     }
-  d_npend_ = dalloc<int>(c_.max_rows);
   for (int s = 0; s < c_.slots; s++) {
     auto& sl = *slots_[s];
     sl.gdn_rec = dalloc<uint8_t>(2 * rb * ngdn);  // two parities (P020 reads one while writing the other)
@@ -107,10 +106,20 @@ void Engine::mtp_upload() {
   cand_send_ = dalloc<SparseCand>(LR * kSparseRec);  // P019 records
   cand_recv_ = dalloc<SparseCand>(2 * LR * kSparseRec);
   qcbuf_ = dalloc<SparseCand>(2 * LR * kSparseRec);
-  d_nacc_ = dalloc<int>(LR), d_next_ = dalloc<int>(LR), d_pst_ = dalloc<int>(LR + 1), d_qst_ = dalloc<int>(LR + 1);
-  d_drafts_ = dalloc<int>(LR), d_temp_ = dalloc<float>(LR), d_seed_ = dalloc<uint64_t>(LR), d_ctr_ = dalloc<uint64_t>(LR);
-  d_topk_ = dalloc<int>(LR), d_topp_ = dalloc<float>(LR), d_minp_ = dalloc<float>(LR);
-  d_pen_ = dalloc<PenSeq>(LR), d_last_ = dalloc<int>(LR), d_p01_ = dalloc<int>(2);
+  d_nacc_ = dalloc<int>(LR), d_next_ = dalloc<int>(LR), d_drafts_ = dalloc<int>(LR), d_minp_ = dalloc<float>(LR);
+  d_pen_ = dalloc<PenSeq>(LR), d_p01_ = dalloc<int>(2);
+  {  // input arrays a call writes together, one block each (P201: one copy): the sampling keys; a round's row layout
+    const size_t o8 = (LR * 12 + 7) & ~size_t(7);
+    uint8_t* k = dalloc<uint8_t>(o8 + LR * 16);  // temp · top_k · top_p · seed · ctr
+    d_temp_ = reinterpret_cast<float*>(k), d_topk_ = reinterpret_cast<int*>(k + LR * 4);
+    d_topp_ = reinterpret_cast<float*>(k + LR * 8);
+    d_seed_ = reinterpret_cast<uint64_t*>(k + o8), d_ctr_ = reinterpret_cast<uint64_t*>(k + o8 + LR * 8);
+    in_add(k, o8 + LR * 16);
+    int* r = dalloc<int>(3 * (LR + 1));  // pst · qst · last
+    d_pst_ = r, d_qst_ = r + LR + 1, d_last_ = r + 2 * (LR + 1);
+    in_add(r, 3 * (LR + 1) * 4);
+  }
+  in_add(d_drafts_, LR * 4), in_add(d_minp_, LR * 4), in_add(d_pen_, LR * sizeof(PenSeq)), in_add(d_nacc_, LR * 4);
   {
     const int p01[2] = {0, 1};
     CUDA_CHECK(cudaMemcpy(d_p01_, p01, sizeof p01, cudaMemcpyHostToDevice));
@@ -120,6 +129,13 @@ void Engine::mtp_upload() {
   Xb_ = dalloc<bf16>(R * 10240);
   Xh_ = dalloc<bf16>(R * 10240);
   d_src_ = dalloc<int>(R);
+  in_add(d_src_, std::min<size_t>(kGraphRows, R) * 4);
+  {  // P023 in batch mode: src · pos · seq_start · RoPE rows of the last rows (B ≤ slots)
+    const size_t S = c_.slots;
+    int* l = dalloc<int>(9 * S + 1);
+    d_src2_ = l, d_pos2_ = l + S, d_seq3_ = l + 2 * S, d_rp2_ = l + 3 * S + 1;
+    in_add(l, (9 * S + 1) * 4);
+  }
   mtp_ = std::move(m);
   draft_lm_upload();
 }
@@ -188,13 +204,16 @@ const float* Engine::mtp_step(const std::vector<int>& ids, const std::vector<int
     const float* lg = nullptr;
     for (int o = 0; o < M; o += kPiece) {
       const int n = std::min(kPiece, M - o);
-      CUDA_CHECK(cudaMemcpyAsync(d_ids_, ids.data() + o, n * 4, cudaMemcpyHostToDevice, s_));
+      up(d_ids_, ids.data() + o, n * 4);
       lg = mtp_core({pos.begin() + o, pos.begin() + o + n}, slot, {0, n}, {src.begin() + o, src.begin() + o + n},
                     from_target, false);
     }
     return lg;
   }
-  CUDA_CHECK(cudaMemcpyAsync(d_ids_, ids.data(), M * 4, cudaMemcpyHostToDevice, s_));
+  {
+    FlagScope batch(batch_, batch_ok(M, B));  // P201: sent with the pass's inputs
+    up(d_ids_, ids.data(), M * 4);
+  }
   return mtp_core(pos, slot, seq_start, src, from_target, all_logits);
 }
 
@@ -203,14 +222,16 @@ const float* Engine::mtp_core(const std::vector<int>& pos, const std::vector<int
                               bool all_logits) {
   const int M = int(pos.size()), B = int(slot.size());
   auto& m = *mtp_;
+  if (B > c_.slots) qlog::fail("mtp", "%d sequences > %d slots", B, c_.slots);
   for (int b = 0; b < B; b++) kv_ensure(slot[b], *std::max_element(pos.begin() + seq_start[b], pos.begin() + seq_start[b + 1]) + 1);
-  CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos.data(), M * 4, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_seq_, seq_start.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_src_, src.data(), M * 4, cudaMemcpyHostToDevice, s_));
+  FlagScope batch(batch_, batch_ok(M, B));  // P201: the inputs below as one copy per array
+  up(d_pos_, pos.data(), M * 4);
+  up(d_seq_, seq_start.data(), (B + 1) * 4);
+  up(d_src_, src.data(), M * 4);
   const int* rp = rope_rows(pos, slot, seq_start);  // images / videos: mRoPE positions (null: text)
   std::vector<QsaCache*> qp(B);
   for (int b = 0; b < B; b++) qp[b] = m.d_qc + slot[b];
-  CUDA_CHECK(cudaMemcpyAsync(m.d_qp, qp.data(), B * sizeof(void*), cudaMemcpyHostToDevice, s_));
+  up(m.d_qp, qp.data(), B * sizeof(void*));
 
   // P023 mtp_last_rows: when a sequence has several rows (the first draft pass of a round, prefill head passes), only
   // its last row's output is used (logits, the next pass's hidden); the others only have to write the head's caches.
@@ -224,6 +245,24 @@ const float* Engine::mtp_core(const std::vector<int>& pos, const std::vector<int
   bf16* const Xc = last_only ? Xa_ : Xb_;  // the state, qkv and injection rows the rest of the pass runs on
   bf16* const t0c = last_only ? Xa_ + size_t(B) * 10240 : t0_;
   bf16* const iac = last_only ? t0c + size_t(B) * m.q.qkv.n : inj_a_;
+  // the last rows' inputs: in batch mode sent now into their own arrays (a graph holds no host copy), otherwise copied
+  // over d_src_ / d_pos_ / d_seq_ / d_rp_ in the pass, after the cache writes of all rows (stream order)
+  const bool pre = last_only && batch_;
+  const int* srcL = pre ? d_src2_ : d_src_;
+  const int* posL = pre ? d_pos2_ : d_pos_;
+  const int* seqL = pre ? d_seq3_ : d_seq_;
+  const int* rpL = rp;
+  if (pre) {
+    up(d_src2_, lrow.data(), B * 4);
+    up(d_pos2_, lpos.data(), B * 4);
+    up(d_seq3_, lseq.data(), (B + 1) * 4);
+    if (rp) rpL = rope_rows(lpos, slot, lseq, d_rp2_);
+  }
+  up_send();
+  const int maxp = *std::max_element(pos.begin(), pos.end());
+  const int src_kind = head_src_ ? 2 : from_target ? 1 : 0;
+  // P201: one graph per pass shape; without all logits the head copies each sequence's last row (fixed when it is row b)
+  const bool graph = batch_ && (all_logits || M == B || last_only);
   nmark_ = 0;
   auto enqueue = [&] {
   qlog::where_layer() = kLayers;  // the MTP layer
@@ -242,17 +281,19 @@ const float* Engine::mtp_core(const std::vector<int>& pos, const std::vector<int
   // the decoder layer (QSA), as in Engine::step with the injection of the token branch = unit weights
   hc_combine_mix(m.ahc, Xb_, bo_, nullptr, u_, inj_a_, M, s_);
   lin_forward(m.q.qkv, u_, t0_, M, s_);
-  if (last_only) {  // P023: every row's cache writes, then the last rows alone (d_src_ / d_pos_ / d_seq_ reused in order)
+  if (last_only) {  // P023: every row's cache writes, then the last rows alone
     qsa_prepare(m.q, t0_, d_pos_, m.d_qp, d_seq_, B, M, s_, rp);
-    CUDA_CHECK(cudaMemcpyAsync(d_src_, lrow.data(), B * 4, cudaMemcpyHostToDevice, s_));
-    gather_rows(Xb_, d_src_, Xc, B, 10240, s_);
-    gather_rows(t0_, d_src_, t0c, B, m.q.qkv.n, s_);
-    gather_rows4(inj_a_, d_src_, iac, B, 4, s_);
-    CUDA_CHECK(cudaMemcpyAsync(d_pos_, lpos.data(), B * 4, cudaMemcpyHostToDevice, s_));
-    CUDA_CHECK(cudaMemcpyAsync(d_seq_, lseq.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
-    if (rp) rope_rows(lpos, slot, lseq);  // the last rows' (same buffer, after qsa_prepare in stream order)
+    if (!pre) CUDA_CHECK(cudaMemcpyAsync(d_src_, lrow.data(), B * 4, cudaMemcpyHostToDevice, s_));
+    gather_rows(Xb_, srcL, Xc, B, 10240, s_);
+    gather_rows(t0_, srcL, t0c, B, m.q.qkv.n, s_);
+    gather_rows4(inj_a_, srcL, iac, B, 4, s_);
+    if (!pre) {
+      CUDA_CHECK(cudaMemcpyAsync(d_pos_, lpos.data(), B * 4, cudaMemcpyHostToDevice, s_));
+      CUDA_CHECK(cudaMemcpyAsync(d_seq_, lseq.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
+      if (rp) rope_rows(lpos, slot, lseq);  // the last rows' (same buffer, after qsa_prepare in stream order)
+    }
   }
-  qsa_core(m.q, t0c, d_pos_, t2_, m.d_qp, d_seq_, B, Mb, nullptr, s_, *std::max_element(pos.begin(), pos.end()), rp);
+  qsa_core(m.q, t0c, posL, t2_, m.d_qp, seqL, B, Mb, nullptr, s_, maxp, rpL);
   lin_forward(m.q.o, t2_, part_, Mb, s_);
   ar(part_, size_t(Mb) * kHidden, s_);
   mark("mtp.attn");
@@ -267,9 +308,15 @@ const float* Engine::mtp_core(const std::vector<int>& pos, const std::vector<int
   hc_combine_mix(m.mixer, Xc, bo_, inj_m_, y_, nullptr, Mb, s_);  // Xc materialised: next draft step's hidden
   if (last_only) CUDA_CHECK(cudaMemcpyAsync(Xb_, Xc, size_t(B) * 10240 * sizeof(bf16), cudaMemcpyDeviceToDevice, s_));
   mark("mtp.hc");
-  head_enqueue(Mb, B, last_only ? lseq : seq_start, all_logits, true);
+  head_compute(Mb, B, last_only ? lseq : seq_start, all_logits, true);
   };
-  enqueue();
+  if (graph)
+    graph_run({1, M, B, Mb, last_only, all_logits, src_kind, sparse_, rp != nullptr, qsa_core_cluster(Mb, B, maxp),
+               patch::hash()},
+              1, [&](int) { enqueue(); });
+  else
+    enqueue();
+  head_gather(all_logits ? M : B, true);
   for (int b = 0; b < B; b++) head_last_[b] = last_only ? b : lrow[b];  // row of Xb_ holding sequence b's next hidden
   return head_finish(all_logits ? M : B);
 }
@@ -284,20 +331,23 @@ const float* Engine::verify(const std::vector<int>& ids, const std::vector<int>&
   // the logits rows (≤ logit_rows) are checked by step().
   if (M > kPleCinRows) qlog::fail("verify", "%d rows > %d (PLE conv inputs of one pass)", M, kPleCinRows);
   spec_pos0_.assign(B, 0), spec_rows_.assign(B, 0);
+  std::vector<CopyJob> cp;
   for (int b = 0; b < B; b++) {
     const int rows = seq_start[b + 1] - seq_start[b];
     if (rows < 1 || rows > kGdnRecRows) qlog::fail("verify", "sequence %d: %d rows (1…%d)", b, rows, kGdnRecRows);
     auto& sl = *slots_[slot[b]];
-    CUDA_CHECK(cudaMemcpyAsync(sl.ple_snap, sl.ple_conv, sizeof(bf16) * 9 * 10240, cudaMemcpyDeviceToDevice, s_));
+    cp.push_back({sl.ple_snap, sl.ple_conv, sizeof(bf16) * 9 * 10240});
     spec_pos0_[b] = pos[seq_start[b]], spec_rows_[b] = rows;
   }
+  dcopy(cp);
   spec_ = true;
   const float* lg = step(ids, pos, slot, seq_start, true);
   spec_ = false;
   const bf16* cin = ple_last_cin(ple_);
+  cp.clear();
   for (int b = 0; b < B; b++)
-    CUDA_CHECK(cudaMemcpyAsync(slots_[slot[b]]->ple_rec, cin + size_t(seq_start[b]) * 10240,
-                               sizeof(bf16) * spec_rows_[b] * 10240, cudaMemcpyDeviceToDevice, s_));
+    cp.push_back({slots_[slot[b]]->ple_rec, cin + size_t(seq_start[b]) * 10240, sizeof(bf16) * spec_rows_[b] * 10240});
+  dcopy(cp);
   spec_slot_ = slot;
   return lg;
 }
@@ -344,17 +394,19 @@ void Engine::commit(const std::vector<int>& n) {
   }
   // PLE: window = last 9 rows of (state before the step ‖ conv inputs of the kept rows); copies, so bit-exact
   constexpr size_t RW = 10240, RB = RW * sizeof(bf16);
+  std::vector<CopyJob> cp;
   for (int b = 0; b < B; b++) {
     auto& sl = *slots_[spec_slot_[b]];
     const int k = n[b];
     if (k >= 9) {
-      CUDA_CHECK(cudaMemcpyAsync(sl.ple_conv, sl.ple_rec + (k - 9) * RW, 9 * RB, cudaMemcpyDeviceToDevice, s_));
+      cp.push_back({sl.ple_conv, sl.ple_rec + (k - 9) * RW, 9 * RB});
     } else {
-      CUDA_CHECK(cudaMemcpyAsync(sl.ple_conv, sl.ple_snap + k * RW, (9 - k) * RB, cudaMemcpyDeviceToDevice, s_));
-      if (k) CUDA_CHECK(cudaMemcpyAsync(sl.ple_conv + (9 - k) * RW, sl.ple_rec, k * RB, cudaMemcpyDeviceToDevice, s_));
+      cp.push_back({sl.ple_conv, sl.ple_snap + k * RW, (9 - k) * RB});
+      if (k) cp.push_back({sl.ple_conv + (9 - k) * RW, sl.ple_rec, k * RB});
     }
     hist_[spec_slot_[b]].resize(spec_pos0_[b] + k);
   }
+  dcopy(cp);
   spec_slot_.clear();  // (pageable host sources: cudaMemcpyAsync has staged them before returning, as in step())
 }
 
@@ -366,22 +418,22 @@ void Engine::commit(const std::vector<int>& n) {
 // everything emitted — exactness holds.
 static constexpr uint64_t kSeedAcc = 0x9E3779B97F4A7C15ull, kSeedFirst = 0xD1B54A32D192ED03ull;
 
-// sample one token per row of lg_ (rows 0 … B−1, one per sequence) into dst (device), keys and truncation per sequence
-static void sample_keys(const std::vector<SpecSeq*>& q, uint64_t xr, const std::vector<uint64_t>& ctr, float* d_temp,
-                        int* d_topk, float* d_topp, uint64_t* d_seed, uint64_t* d_ctr, cudaStream_t s,
-                        float* d_minp = nullptr) {
+// sampling keys and truncation per sequence (row b of the sampling call ← q[b]) into d_temp_ … d_ctr_ (d_minp_ if
+// min_p), sent before the sampling kernels that follow
+void Engine::sample_keys(const std::vector<SpecSeq*>& q, uint64_t xr, const std::vector<uint64_t>& ctr, bool min_p) {
   const int B = int(q.size());
   std::vector<float> t(B), tp(B), mp(B);
   std::vector<int> tk(B);
   std::vector<uint64_t> sd(B);
   for (int b = 0; b < B; b++)
     t[b] = q[b]->temp, tk[b] = q[b]->top_k, tp[b] = q[b]->top_p, sd[b] = q[b]->seed ^ xr, mp[b] = q[b]->min_p;
-  if (d_minp) CUDA_CHECK(cudaMemcpyAsync(d_minp, mp.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(d_temp, t.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(d_topk, tk.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(d_topp, tp.data(), B * 4, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(d_seed, sd.data(), B * 8, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(d_ctr, ctr.data(), B * 8, cudaMemcpyHostToDevice, s));
+  if (min_p) up(d_minp_, mp.data(), B * 4);
+  up(d_temp_, t.data(), B * 4);
+  up(d_topk_, tk.data(), B * 4);
+  up(d_topp_, tp.data(), B * 4);
+  up(d_seed_, sd.data(), B * 8);
+  up(d_ctr_, ctr.data(), B * 8);
+  up_send();
 }
 
 // The head has just run over each sequence's rows fss[b] … fss[b+1]−1 (its logits lg, row b = its last row). Draft k
@@ -395,6 +447,9 @@ bool Engine::sparse_seqs(const std::vector<SpecSeq*>& q) const {
 
 void Engine::drafts(std::vector<SpecSeq*>& q, const std::vector<int>& fss,
                     const std::function<const float*(int)>& first) {
+  // P201: the head passes and the chain's draws queued without host syncs (draft_chain reads the drafts at its end)
+  const bool g = batch_ok(0, int(q.size()));
+  FlagScope batch(batch_, g), nosync(nosync_, g || nosync_);
   bool sp = sparse_seqs(q);
   for (int attempt = 0;; attempt++) {
     sparse_ = sp;
@@ -418,25 +473,27 @@ bool Engine::draft_chain(std::vector<SpecSeq*>& q, const std::vector<int>& fss, 
   std::vector<uint64_t> ctr(B);
   for (int i = 0; i < k; i++) {
     for (int b = 0; b < B; b++) ctr[b] = uint64_t(q[b]->pos + i + 1);
-    sample_keys(q, 0, ctr, d_temp_, d_topk_, d_topp_, d_seed_, d_ctr_, s_);
+    sample_keys(q, 0, ctr, false);
     if (sp) sample_rows_sparse(cand_recv_, B, B, kVocab, d_temp_, d_topk_, d_topp_, d_seed_, d_ctr_, d_ids_, nullptr, s_);
     else sample_rows(lg, B, kVocab, d_temp_, d_topk_, d_topp_, d_seed_, d_ctr_, d_ids_, nullptr, s_);
     CUDA_CHECK(cudaMemcpy2DAsync(d_drafts_ + i, size_t(k) * 4, d_ids_, 4, 4, B, cudaMemcpyDeviceToDevice, s_));
-    if (any_t)  // q of the accept test, kept with the sequence (its drafts outlive this call: spec_begin is per sequence)
+    if (any_t) {  // q of the accept test, kept with the sequence (its drafts outlive this call: spec_begin is per sequence)
+      std::vector<CopyJob> cp;
       for (int b = 0; b < B; b++) {
         if (!(q[b]->temp > 0.f && i < q[b]->depth)) continue;
         auto& sl = *slots_[q[b]->slot];
         if (sp) {  // P019: both ranks' records of row b, and this rank's half (for a full-row fallback of the accept)
           for (int r = 0; r < 2; r++)
-            CUDA_CHECK(cudaMemcpyAsync(sl.dqc + (size_t(i) * 2 + r) * kSparseRec, cand_recv_ + (size_t(r) * B + b) * kSparseRec,
-                                       kSparseRec * sizeof(SparseCand), cudaMemcpyDeviceToDevice, s_));
-          CUDA_CHECK(cudaMemcpyAsync(sl.dq + size_t(i) * kVocab, lg_half_ + (size_t(c_.rank) * B + b) * kVocabHalf,
-                                     size_t(kVocabHalf) * 4, cudaMemcpyDeviceToDevice, s_));
+            cp.push_back({sl.dqc + (size_t(i) * 2 + r) * kSparseRec, cand_recv_ + (size_t(r) * B + b) * kSparseRec,
+                          kSparseRec * sizeof(SparseCand)});
+          cp.push_back({sl.dq + size_t(i) * kVocab, lg_half_ + (size_t(c_.rank) * B + b) * kVocabHalf,
+                        size_t(kVocabHalf) * 4});
         } else {
-          CUDA_CHECK(cudaMemcpyAsync(sl.dq + size_t(i) * kVocab, lg + size_t(b) * kVocab, size_t(kVocab) * 4,
-                                     cudaMemcpyDeviceToDevice, s_));
+          cp.push_back({sl.dq + size_t(i) * kVocab, lg + size_t(b) * kVocab, size_t(kVocab) * 4});
         }
       }
+      dcopy(cp);
+    }
     if (i + 1 == k) break;
     for (int b = 0; b < B; b++) pos[b] = q[b]->pos + i, src[b] = i == 0 ? head_last_[b] : b;
     lg = mtp_core(pos, slot, seq, src, false, false);
@@ -493,19 +550,19 @@ int Engine::spec_begin(SpecSeq& q, int row0, int lrow, const std::vector<int>& n
   kv_ensure(q.slot, q.pos + q.depth + 1);  // the drafts' head positions, before anything changes (KvFull)
   std::vector<SpecSeq*> one{&q};
   // first token from the step's logits row lrow → the head's token for the prompt's last row (d_ids_[n − 1])
-  sample_keys(one, kSeedFirst, {uint64_t(q.pos)}, d_temp_, d_topk_, d_topp_, d_seed_, d_ctr_, s_, d_minp_);
+  sample_keys(one, kSeedFirst, {uint64_t(q.pos)}, true);
   if (pen_upload(one))  // the prompt's last row: prompt marks, no generated tokens yet
     penalize_rows(lg_ + size_t(lrow) * kVocab, kVocab, 0, kVocab, kVocab, 1, d_p01_, nullptr, nullptr, 1, d_pen_, s_);
   sample_rows(lg_ + size_t(lrow) * kVocab, 1, kVocab, d_temp_, d_topk_, d_topp_, d_minp_, d_seed_, d_ctr_,
               d_ids_ + n - 1, nullptr, s_);
-  if (n > 1) CUDA_CHECK(cudaMemcpyAsync(d_ids_, next_ids.data(), (n - 1) * 4, cudaMemcpyHostToDevice, s_));
+  if (n > 1) up(d_ids_, next_ids.data(), (n - 1) * 4);
   CUDA_CHECK(cudaMemcpyAsync(&q.last, d_ids_ + n - 1, 4, cudaMemcpyDeviceToHost, s_));
   std::vector<int> pos(n), src(n);
   for (int j = 0; j < n; j++) pos[j] = p0 + j, src[j] = row0 + j;
   drafts(one, {0, n}, [&](int attempt) {
     if (attempt > 0) {  // the chain overwrote d_ids_: the chunk's next tokens and the first token again
-      if (n > 1) CUDA_CHECK(cudaMemcpyAsync(d_ids_, next_ids.data(), (n - 1) * 4, cudaMemcpyHostToDevice, s_));
-      CUDA_CHECK(cudaMemcpyAsync(d_ids_ + n - 1, &q.last, 4, cudaMemcpyHostToDevice, s_));
+      if (n > 1) up(d_ids_, next_ids.data(), (n - 1) * 4);
+      up(d_ids_ + n - 1, &q.last, 4);
     }
     return mtp_core(pos, {q.slot}, {0, n}, src, true, false);  // syncs: q.last is valid after it
   });
@@ -517,7 +574,7 @@ int Engine::spec_first(SpecSeq& q, int lrow) {
   if (q.depth < 1 || q.depth + 1 > kGdnRecRows || q.depth > c_.logit_rows || q.pos < 1)
     qlog::fail("spec", "spec_first: depth %d · position %d", q.depth, q.pos);
   std::vector<SpecSeq*> one{&q};
-  sample_keys(one, kSeedFirst, {uint64_t(q.pos)}, d_temp_, d_topk_, d_topp_, d_seed_, d_ctr_, s_, d_minp_);
+  sample_keys(one, kSeedFirst, {uint64_t(q.pos)}, true);
   if (pen_upload(one))  // the prompt's last row: prompt marks, no generated tokens yet
     penalize_rows(lg_ + size_t(lrow) * kVocab, kVocab, 0, kVocab, kVocab, 1, d_p01_, nullptr, nullptr, 1, d_pen_, s_);
   sample_rows(lg_ + size_t(lrow) * kVocab, 1, kVocab, d_temp_, d_topk_, d_topp_, d_minp_, d_seed_, d_ctr_, d_ids_, nullptr,
@@ -532,7 +589,7 @@ void Engine::spec_rest(SpecSeq& q, int src_row) {
   if (src_row < 0 || src_row >= c_.max_rows) qlog::fail("spec", "spec_rest: source row %d", src_row);
   kv_ensure(q.slot, q.pos + q.depth + 1);  // the drafts' head positions, before anything changes (KvFull)
   drafts(one, {0, 1}, [&](int) {
-    CUDA_CHECK(cudaMemcpyAsync(d_ids_, &q.last, 4, cudaMemcpyHostToDevice, s_));  // head token of the last prompt row
+    up(d_ids_, &q.last, 4);  // head token of the last prompt row
     return mtp_core({q.pos - 1}, {q.slot}, {0, 1}, {src_row}, true, false);
   });
 }
@@ -594,15 +651,19 @@ std::vector<std::vector<int>> Engine::spec_round(std::vector<SpecSeq*>& q) {
   // P019: the verify leaves candidate records when every sequence's sampling allows it and its drafts kept records
   bool sp = sparse_seqs(q);
   for (auto* x : q) sp = sp && (!(x->temp > 0.f) || x->q_sparse);
+  // P201: inputs through the pinned mirrors; the host waits only for the accept and for the drafts
+  const bool g = batch_ok(0, B);
+  FlagScope batch(batch_, g), nosync(nosync_, g || nosync_);
   // row layout before the verify: the penalties of its target rows read it in the lm_head (and the accept after)
-  CUDA_CHECK(cudaMemcpyAsync(d_pst_, seq.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_qst_, qst.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_drafts_, dr.data(), dr.size() * 4, cudaMemcpyHostToDevice, s_));
+  up(d_pst_, seq.data(), (B + 1) * 4);
+  up(d_qst_, qst.data(), (B + 1) * 4);
+  up(d_drafts_, dr.data(), dr.size() * 4);
   const bool pen = pen_upload(q);
   if (pen) {  // each sequence's `last` counts from now on (as the caller left it — a replaced one counts as replaced)
     std::vector<int> lasts(B);
     for (int b = 0; b < B; b++) lasts[b] = q[b]->last;
-    CUDA_CHECK(cudaMemcpyAsync(d_last_, lasts.data(), B * 4, cudaMemcpyHostToDevice, s_));
+    up(d_last_, lasts.data(), B * 4);
+    up_send();
     penalty_add(d_pen_, B, nullptr, nullptr, nullptr, d_last_, kVocab, s_);
     pen_B_ = B;
   }
@@ -614,7 +675,7 @@ std::vector<std::vector<int>> Engine::spec_round(std::vector<SpecSeq*>& q) {
   // accept on the GPU (both ranks hold the same logits and keys → the same decisions)
   std::vector<uint64_t> ctr(B);
   for (int b = 0; b < B; b++) ctr[b] = uint64_t(q[b]->pos);
-  sample_keys(q, kSeedAcc, ctr, d_temp_, d_topk_, d_topp_, d_seed_, d_ctr_, s_, d_minp_);
+  sample_keys(q, kSeedAcc, ctr, true);
   std::vector<int> na(B), nx(B);
   auto read_acc = [&] {
     CUDA_CHECK(cudaMemcpyAsync(na.data(), d_nacc_, B * 4, cudaMemcpyDeviceToHost, s_));
@@ -629,12 +690,21 @@ std::vector<std::vector<int>> Engine::spec_round(std::vector<SpecSeq*>& q) {
   };
   if (sp) {  // P019: records of the verify rows and of the drafts (gathered in q_start order)
     const int Q = qst[B];
+    std::vector<CopyJob> cp;  // P201: one launch (the rows of each 2-D copy)
     for (int b = 0; b < B; b++)
       if (q[b]->temp > 0.f)
-        for (int r = 0; r < 2; r++)
+        for (int r = 0; r < 2; r++) {
+          if (batch_) {
+            for (int j = 0; j < kb[b]; j++)
+              cp.push_back({qcbuf_ + (size_t(r) * Q + qst[b] + j) * kSparseRec,
+                            slots_[q[b]->slot]->dqc + (size_t(j) * 2 + r) * kSparseRec, kSparseRec * sizeof(SparseCand)});
+            continue;
+          }
           CUDA_CHECK(cudaMemcpy2DAsync(qcbuf_ + (size_t(r) * Q + qst[b]) * kSparseRec, kSparseRec * sizeof(SparseCand),
                                        slots_[q[b]->slot]->dqc + size_t(r) * kSparseRec, 2 * kSparseRec * sizeof(SparseCand),
                                        kSparseRec * sizeof(SparseCand), kb[b], cudaMemcpyDeviceToDevice, s_));
+        }
+    dcopy(cp);
     spec_accept_sparse(cand_recv_, seq[B], d_pst_, qcbuf_, std::max(Q, 1), d_qst_, d_drafts_, B, kVocab, d_temp_,
                        d_topk_, d_topp_, d_minp_, nullptr, d_seed_, d_ctr_, d_nacc_, d_next_, s_);
     read_acc();
@@ -662,7 +732,7 @@ std::vector<std::vector<int>> Engine::spec_round(std::vector<SpecSeq*>& q) {
     q[b]->pos += na[b] + 1, q[b]->last = nx[b];
   }
   drafts(q, fss, [&](int) {
-    CUDA_CHECK(cudaMemcpyAsync(d_ids_, hid.data(), hid.size() * 4, cudaMemcpyHostToDevice, s_));
+    up(d_ids_, hid.data(), hid.size() * 4);
     return mtp_core(hpos, slot, fss, hsrc, true, false);
   });
   phase("drafts");
@@ -691,13 +761,16 @@ std::vector<int> Engine::spec_copy(SpecSeq& q, const std::vector<int>& copy) {
   std::vector<SpecSeq*> one{&q};
   const bool sp = sparse_seqs(one);  // P019: the verify leaves candidate records
   // row layout for the penalties of the verify rows (row i: the copied tokens before it as extras), as spec_round
+  const bool g = batch_ok(0, 1);  // P201 (as spec_round)
+  FlagScope batch(batch_, g), nosync(nosync_, g || nosync_);
   const int pst[2] = {0, M}, qst[2] = {0, k};
-  CUDA_CHECK(cudaMemcpyAsync(d_pst_, pst, sizeof pst, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_qst_, qst, sizeof qst, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_drafts_, copy.data(), k * 4, cudaMemcpyHostToDevice, s_));
+  up(d_pst_, pst, sizeof pst);
+  up(d_qst_, qst, sizeof qst);
+  up(d_drafts_, copy.data(), k * 4);
   const bool pen = pen_upload(one);
   if (pen) {  // `last` counts from now on
-    CUDA_CHECK(cudaMemcpyAsync(d_last_, &q.last, 4, cudaMemcpyHostToDevice, s_));
+    up(d_last_, &q.last, 4);
+    up_send();
     penalty_add(d_pen_, 1, nullptr, nullptr, nullptr, d_last_, kVocab, s_);
     pen_B_ = 1;
   }
@@ -709,7 +782,7 @@ std::vector<int> Engine::spec_copy(SpecSeq& q, const std::vector<int>& copy) {
   std::vector<SpecSeq*> rows(M, &q);
   std::vector<uint64_t> ctr(M);
   for (int i = 0; i < M; i++) ctr[i] = uint64_t(q.pos + 1 + i);
-  sample_keys(rows, kSeedFirst, ctr, d_temp_, d_topk_, d_topp_, d_seed_, d_ctr_, s_, d_minp_);
+  sample_keys(rows, kSeedFirst, ctr, true);
   std::vector<int> drawn(M);
   auto read = [&] {
     CUDA_CHECK(cudaMemcpyAsync(drawn.data(), d_next_, M * 4, cudaMemcpyDeviceToHost, s_));
@@ -732,7 +805,8 @@ std::vector<int> Engine::spec_copy(SpecSeq& q, const std::vector<int>& copy) {
   int na = 0;
   while (na < k && drawn[na] == copy[na]) na++;
   if (pen) {  // the kept copies (the drawn token after them is the next round's `last`)
-    CUDA_CHECK(cudaMemcpyAsync(d_nacc_, &na, 4, cudaMemcpyHostToDevice, s_));
+    up(d_nacc_, &na, 4);
+    up_send();
     penalty_add(d_pen_, 1, d_drafts_, d_qst_, d_nacc_, nullptr, kVocab, s_);
   }
   commit({na + 1});
@@ -743,7 +817,7 @@ std::vector<int> Engine::spec_copy(SpecSeq& q, const std::vector<int>& copy) {
   q.pos += na + 1, q.last = drawn[na];
   const std::vector<int> fss{0, na + 1};
   drafts(one, fss, [&](int) {
-    CUDA_CHECK(cudaMemcpyAsync(d_ids_, out.data(), out.size() * 4, cudaMemcpyHostToDevice, s_));
+    up(d_ids_, out.data(), out.size() * 4);
     return mtp_core(hpos, slot, fss, hsrc, true, false);
   });
   return out;
@@ -759,7 +833,7 @@ bool Engine::pen_upload(const std::vector<SpecSeq*>& q) {
     v[b] = PenSeq{on ? slots_[x->slot]->pen : PenSeen{}, x->rep, x->freq, x->pres};
     any |= on;
   }
-  if (any) CUDA_CHECK(cudaMemcpyAsync(d_pen_, v.data(), v.size() * sizeof(PenSeq), cudaMemcpyHostToDevice, s_));
+  if (any) up(d_pen_, v.data(), v.size() * sizeof(PenSeq));
   return any;
 }
 
@@ -787,8 +861,8 @@ void Engine::pen_add(int slot, const std::vector<int>& toks) {
   put_tokens(d_ptok_, ptok_cap_, toks, s_);
   const PenSeq one{st, 1.f, 0.f, 0.f};
   const int ts[2] = {0, int(toks.size())};
-  CUDA_CHECK(cudaMemcpyAsync(d_pen_, &one, sizeof one, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_last_, ts, sizeof ts, cudaMemcpyHostToDevice, s_));
+  up(d_pen_, &one, sizeof one);
+  up(d_last_, ts, sizeof ts);
   penalty_add(d_pen_, 1, d_ptok_, d_last_, nullptr, nullptr, kVocab, s_);
   CUDA_CHECK(cudaStreamSynchronize(s_));
 }

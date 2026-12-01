@@ -17,5 +17,6 @@ std::string active();     // "P001 rdma_ar, …" or "none" — logged once at en
 void set(Id id, bool on); // tests: switch a patch inside one process (base vs patch comparisons)
 void set(const std::string& name, bool on);
 bool on(const std::string& name);  // by name (bindings); unknown name → fail
+long hash();              // the current switch state (CUDA-graph keys: a graph keeps the kernels of its capture)
 
 }  // namespace q38::patch

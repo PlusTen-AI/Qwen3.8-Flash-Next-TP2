@@ -67,6 +67,12 @@ bool on(const std::string& name) {
   return false;
 }
 
+long hash() {
+  unsigned long h = 1469598103934665603ull;
+  for (auto& [k, e] : table()) h = (h ^ unsigned(2 * e.num + e.on)) * 1099511628211ull;
+  return long(h);
+}
+
 std::string active() {
   std::string s;
   char buf[96];

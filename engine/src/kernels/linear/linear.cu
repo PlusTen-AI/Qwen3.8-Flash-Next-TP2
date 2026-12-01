@@ -27,6 +27,7 @@
 #include "kernels/linear/linear.h"
 #include "core/log.h"
 #include "model/patches.h"
+#include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 
 namespace q38 {
 namespace cg = cooperative_groups;
@@ -79,6 +80,7 @@ struct Args {
   float gs;                   // NVFP4: global scale · 2^8, applied to the fp32 sums
   const uint8_t* pb;          // P013: row bases
   const uint32_t *xo, *xe;    // P013: per tile exception offsets, exceptions
+  int pdl;                    // P380: launched as a programmatic dependent (weights before griddepcontrol.wait)
 };
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
@@ -136,7 +138,7 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
   const int S = gridDim.y, kb0 = blockIdx.y * a.kb_split, nch = a.kb_split / CK;
   const size_t tile0 = size_t(blockIdx.x) * kWarps;
 
-  auto load = [&](int c, int buf) {
+  auto load_w = [&](int c, int buf) {  // the stage's weights and scales
     uint8_t* st = sm + buf * C::STAGE;
     const int kb = kb0 + c * CK;
 #pragma unroll
@@ -147,12 +149,20 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
       const int tl = tid / (CK * PB), rm = tid % (CK * PB);
       cp16(st + C::WST + tid * 16, a.s + ((tile0 + tl) * a.KB + kb + rm / PB) * Fmt<FMT>::SB + (rm % PB) * 16);
     }
+  };
+  auto load_x = [&](int c, int buf) {  // the stage's activation pieces
+    uint8_t* st = sm + buf * C::STAGE;
+    const int kb = kb0 + c * CK;
 #pragma unroll
     for (int p = tid; p < NT * CK * 32; p += kThreads) {  // piece p = (kbl·NT + nt)·32 + lane'
       const int ln = p & 31, nt = (p >> 5) % NT, kbl = (p >> 5) / NT, m = nt * 8 + (ln >> 2);
       const bf16* src = a.x + size_t(min(m, a.M - 1)) * a.K + (kb + kbl) * 32 + (ln & 3) * 8;
       cp16z(st + C::WST + C::SST + p * 16, src, m < a.M);
     }
+  };
+  auto load = [&](int c, int buf) {
+    load_w(c, buf);
+    load_x(c, buf);
   };
 
   float acc[NT][4];
@@ -167,10 +177,26 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
     ex.init(a.xo, a.xe, T, kb0, lane);
   }
 
+  if (a.pdl) {
+    // P380: the first stages' weights before griddepcontrol.wait (they do not depend on the predecessors), the
+    // activations after it; the first commit group holds those weights and stage 0's activations, so every stage's
+    // data still lands before the cp_wait of its iteration — the same smem contents, the same bits
 #pragma unroll
-  for (int i = 0; i < C::ST - 1; i++) {
-    if (i < nch) load(i, i);
-    cp_commit();
+    for (int i = 0; i < C::ST - 1; i++)
+      if (i < nch) load_w(i, i);
+    asm volatile("griddepcontrol.launch_dependents;\n" :::);
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#pragma unroll
+    for (int i = 0; i < C::ST - 1; i++) {
+      if (i < nch) load_x(i, i);
+      cp_commit();
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < C::ST - 1; i++) {
+      if (i < nch) load(i, i);
+      cp_commit();
+    }
   }
   for (int c = 0; c < nch; c++) {
     cp_wait<C::ST - 2>();
@@ -267,17 +293,27 @@ template <int FMT, int NT, bool F32, int CK, int BUDGET>
 void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   using C = Cfg<FMT, NT, CK, BUDGET>;
   const uint8_t* w = FMT == kPack12 ? L.pk : static_cast<const uint8_t*>(L.w);
-  Args a{w, L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / L.split, L.gs, L.pk_base, L.pk_xo, L.pk_x};
+  const bool pdl = p380::on(M);  // P380: a programmatic dependent, weights requested before the wait
+  Args a{w, L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / L.split, L.gs, L.pk_base, L.pk_xo, L.pk_x, pdl ? 1 : 0};
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(L.npad / kRows, L.split);
   cfg.blockDim = dim3(kThreads);
   cfg.dynamicSmemBytes = C::SMEM;
   cfg.stream = s;
-  cudaLaunchAttribute at[1];
-  at[0].id = cudaLaunchAttributeClusterDimension;
-  at[0].val.clusterDim.x = 1, at[0].val.clusterDim.y = L.split, at[0].val.clusterDim.z = 1;
+  cudaLaunchAttribute at[2];
+  int na = 0;
+  if (L.split > 1) {
+    at[na].id = cudaLaunchAttributeClusterDimension;
+    at[na].val.clusterDim.x = 1, at[na].val.clusterDim.y = L.split, at[na].val.clusterDim.z = 1;
+    na++;
+  }
+  if (pdl) {
+    at[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[na].val.programmaticStreamSerializationAllowed = 1;
+    na++;
+  }
   cfg.attrs = at;
-  cfg.numAttrs = L.split > 1 ? 1 : 0;
+  cfg.numAttrs = na;
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, F32, C, CK>, a));
 }
 

@@ -61,6 +61,14 @@ struct Engine::Mtp {
   Lin lm_q;                                // P006: NVFP4 / MXFP8 copy of this rank's lm_head half, draft passes only
 };
 
+// a flag set for a scope, restored when it ends (exceptions included)
+struct FlagScope {
+  bool& f;
+  bool was;
+  FlagScope(bool& x, bool v) : f(x), was(x) { x = v; }
+  ~FlagScope() { f = was; }
+};
+
 // zeroed device array. The memset runs on the legacy stream, which does not order with the engine's non-blocking
 // streams: wait for it, so work issued later on s_ / cs_ never races the zeroing.
 template <class T>

@@ -44,7 +44,9 @@ class RdmaAR {
   RdmaAR(const RdmaAR&) = delete;
   RdmaAR& operator=(const RdmaAR&) = delete;
 
-  void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s);  // in place, sum, stream-ordered
+  // in place, sum, stream-ordered; pdl (P380): the LL / fused kernels launch as programmatic dependents of the kernel
+  // before them (they wait for it first; their own dependents still launch at their start)
+  void all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s, bool pdl = false);
   int rails() const;
   size_t max_elems() const;
 

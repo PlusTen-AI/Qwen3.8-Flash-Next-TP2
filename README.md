@@ -392,7 +392,7 @@ name both, a picture sent again to be reused from the cache and another picture 
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 22 numbered patches, one line each, all on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 25 numbered patches, one line each, all on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the MTP ones (6, 16) change only the drafts or how many are
 kept, never the output distribution.
@@ -406,6 +406,7 @@ kept, never the output distribution.
 | 12–14, 17 | Decode: lossless 12-bit copies of bf16 weights (HC, linears, router) and a 4-bit copy of the experts' scales |
 | 15, 21, 22 | Decode: HC reads its weights while the all-reduce before it finishes, QSA attention and merge in one kernel at long context, a faster router |
 | 19 | Sampling from each vocabulary half's top-64 (kernels only; not wired into the engine) |
+| 201, 380, 383 | Decode: the verify step and the MTP head passes from CUDA graphs (host inputs as one copy per array, a round syncs only for the accept and the drafts; the verify graph in two parts so its launch hides under the GPU); the step's remaining plain launches as programmatic dependents |
 | 168 | Copy rounds (engine `spec_copy`; the server uses them only with `decode.copy`, off by default) |
 
 ## Layout

@@ -3,6 +3,7 @@
 #include "kernels/mtp/mtp.h"
 
 #include "core/log.h"
+#include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl: these kernels as programmatic dependents in decode-sized passes
 
 namespace q38 {
 namespace {
@@ -41,7 +42,8 @@ __device__ __forceinline__ float block_sum(float v, float* sh) {
 }
 
 // GemmaRMSNorm (vLLM forward_native): x fp32 → x·rsqrt(mean(x²)+eps) → ·(1 + w) → bf16. 8 bf16 per uint4.
-__global__ void __launch_bounds__(kT) k_gemma_norm(const bf16* x, const bf16* w, bf16* y, int D) {
+__global__ void __launch_bounds__(kT) k_gemma_norm(const bf16* x, const bf16* w, bf16* y, int D, int pdl) {
+  if (pdl) p380::enter();
   __shared__ float sh[kW];
   const uint4* xr = reinterpret_cast<const uint4*>(x + size_t(blockIdx.x) * D);
   const uint4* wr = reinterpret_cast<const uint4*>(w);
@@ -66,7 +68,8 @@ __global__ void __launch_bounds__(kT) k_gemma_norm(const bf16* x, const bf16* w,
 }
 
 // out ← bf16(out + bf16(bf16(σ(bf16(v·g))) · down))
-__global__ void __launch_bounds__(kT) k_shared_add(const bf16* v, const bf16* g, const bf16* down, bf16* out) {
+__global__ void __launch_bounds__(kT) k_shared_add(const bf16* v, const bf16* g, const bf16* down, bf16* out, int pdl) {
+  if (pdl) p380::enter();
   __shared__ float sh[kW];
   const size_t o = size_t(blockIdx.x) * kHidden;
   const uint4* vr = reinterpret_cast<const uint4*>(v + o);
@@ -92,12 +95,14 @@ __global__ void __launch_bounds__(kT) k_shared_add(const bf16* v, const bf16* g,
   }
 }
 
-__global__ void k_gather(const uint4* src, const int* idx, uint4* dst, int n16) {
+__global__ void k_gather(const uint4* src, const int* idx, uint4* dst, int n16, int pdl) {
+  if (pdl) p380::enter();
   const uint4* s = src + size_t(idx[blockIdx.x]) * n16;
   uint4* d = dst + size_t(blockIdx.x) * n16;
   for (int i = threadIdx.x; i < n16; i += blockDim.x) d[i] = s[i];
 }
-__global__ void k_gather8(const uint2* src, const int* idx, uint2* dst, int n8) {
+__global__ void k_gather8(const uint2* src, const int* idx, uint2* dst, int n8, int pdl) {
+  if (pdl) p380::enter();
   const uint2* s = src + size_t(idx[blockIdx.x]) * n8;
   uint2* d = dst + size_t(blockIdx.x) * n8;
   for (int i = threadIdx.x; i < n8; i += blockDim.x) d[i] = s[i];
@@ -108,27 +113,33 @@ __global__ void k_gather8(const uint2* src, const int* idx, uint2* dst, int n8) 
 void gemma_norm(const bf16* x, const bf16* w, bf16* y, int M, int D, cudaStream_t s) {
   if (M <= 0) return;
   if (D % 8 || D > 10240) qlog::fail("mtp", "gemma_norm D %d", D);
-  k_gemma_norm<<<M, kT, 0, s>>>(x, w, y, D);
+  const bool pdl = p380::on(M);
+  p380::launch(pdl, k_gemma_norm, dim3(M), dim3(kT), 0, s, x, w, y, D, int(pdl));
   CUDA_CHECK(cudaGetLastError());
 }
 
 void mtp_shared_add(const bf16* v, const bf16* g, const bf16* down, bf16* out, int M, cudaStream_t s) {
   if (M <= 0) return;
-  k_shared_add<<<M, kT, 0, s>>>(v, g, down, out);
+  const bool pdl = p380::on(M);
+  p380::launch(pdl, k_shared_add, dim3(M), dim3(kT), 0, s, v, g, down, out, int(pdl));
   CUDA_CHECK(cudaGetLastError());
 }
 
 void gather_rows(const bf16* src, const int* idx, bf16* dst, int M, int width, cudaStream_t s) {
   if (M <= 0) return;
   if (width % 8) qlog::fail("mtp", "gather width %d", width);
-  k_gather<<<M, 256, 0, s>>>(reinterpret_cast<const uint4*>(src), idx, reinterpret_cast<uint4*>(dst), width / 8);
+  const bool pdl = p380::on(M);
+  p380::launch(pdl, k_gather, dim3(M), dim3(256), 0, s, reinterpret_cast<const uint4*>(src), idx,
+               reinterpret_cast<uint4*>(dst), width / 8, int(pdl));
   CUDA_CHECK(cudaGetLastError());
 }
 
 void gather_rows4(const bf16* src, const int* idx, bf16* dst, int M, int width, cudaStream_t s) {
   if (M <= 0) return;
   if (width % 4) qlog::fail("mtp", "gather width %d", width);
-  k_gather8<<<M, 64, 0, s>>>(reinterpret_cast<const uint2*>(src), idx, reinterpret_cast<uint2*>(dst), width / 4);
+  const bool pdl = p380::on(M);
+  p380::launch(pdl, k_gather8, dim3(M), dim3(64), 0, s, reinterpret_cast<const uint2*>(src), idx,
+               reinterpret_cast<uint2*>(dst), width / 4, int(pdl));
   CUDA_CHECK(cudaGetLastError());
 }
 

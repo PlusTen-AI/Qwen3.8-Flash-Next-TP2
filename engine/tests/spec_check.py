@@ -13,6 +13,11 @@
 5. Copy rounds (--cases copy; Engine::spec_copy, P168), greedy, B = 1: rounds cycle through a copy of plain greedy's
    next 15 tokens (all kept), a 7-token copy with its 4th token wrong (3 kept, then the target's own) and an MTP round:
    tokens equal to plain greedy.
+7. Replay (--cases replay; for P201 / P380, run with them off and named in --patch-after): B = 1 and B = all prompts —
+   a plain decode step (one row a sequence), a verify of depth + 1 rows a sequence, the head over those rows and a
+   head pass of one row a sequence, from one state (snapshot / restore, commit(0)): eager with the patches off, then
+   six times on (eager first sight, captured, replayed) — every output bitwise the eager one (graph replay = eager,
+   and the same cold call replayed gives one result).
 6. Wide verify (--cases wide): --wide sequences (16) × (depth + 1) rows in one verify step (80 at depth 4: above the
    64-row decode kernels, the step runs the prefill kernels of linear, MoE, QSA and PLE) — every sequence's logits rows
    bitwise equal to that sequence verified alone (5 rows, decode kernels); then, after commit of 1 … depth + 1 rows each
@@ -46,7 +51,8 @@ ap.add_argument("--top-k", type=int, default=0, help="sampling cases: top_k (0 =
 ap.add_argument("--top-p", type=float, default=1.0, help="sampling cases: top_p (1 = off; the server default is 0.95)")
 ap.add_argument("--cases", default="py,engine,sample")
 ap.add_argument("--wide", type=int, default=16, help="wide case: sequences in the one verify step")
-ap.add_argument("--patch-after", default="", help="switch this patch on after the plain references (eager vs patch, bitwise)")
+ap.add_argument("--patch-after", default="", help="switch these patches (comma list) on after the plain references "
+                "(eager vs patch, bitwise)")
 a = ap.parse_args()
 OUT = "/work/results/tests/spec"
 os.makedirs(OUT, exist_ok=True)
@@ -64,6 +70,7 @@ else:  # no golden dump (removed 2026-11-24): fixed texts through the checkpoint
             "    if shape == 'rect':\n        return dims[0] * dims[1]\n    raise ValueError(shape)\n\n")
     TEXT = {"short": "Write a Python function that tells whether a number is prime, then explain it briefly.",
             "short2": "List three facts about the Moon and one about the Sun.",
+            "short3": "Explain in two short paragraphs how a hash map handles collisions.",
             "long": "Here is a module:\n\n" + para * 60 + "Rewrite the module with type hints, keeping everything else."}
     prompts = {n: tk.encode(TEXT[n]).ids for n in names}
 L_max = max(len(t) for t in prompts.values())
@@ -107,9 +114,11 @@ for name in names:
     ms_plain[name] = 1e3 * (time.perf_counter() - t0) / a.decode
     ref[name], rl[name] = r, l
 
-if a.patch_after:  # the references above ran without it; everything below compares against them
-    eng.patch(a.patch_after, True)
-    say(qlog.info, "spec", f"{a.patch_after} on (references computed with it off)")
+PATCHES = [x for x in a.patch_after.split(",") if x]
+if PATCHES:  # the references above ran without them; everything below compares against them
+    for x in PATCHES:
+        eng.patch(x, True)
+    say(qlog.info, "spec", f"{a.patch_after} on (references computed with them off)")
 
 # 1. Python loop, greedy, logits bitwise
 for k in [int(x) for x in a.py_depth.split(",") if x and "py" in a.cases]:
@@ -273,6 +282,47 @@ if "copy" in a.cases:
     say(qlog.ok if not bad else qlog.warn, f"spec copy greedy k={k}",
         f"{'tokens = plain greedy' if not bad else 'differ: ' + ' · '.join(bad)} · {made[0]} copy rounds, "
         f"{made[1]} tokens")
+# 7. replay: the decode path's calls eager (patches off) vs on, six times from one state
+if "replay" in a.cases:
+    k = a.depth
+    for group in ([names[0]], names):
+        B = len(group)
+        slots = list(range(B))
+        ln, first, st = [], [], [0]
+        for i, nm in enumerate(group):
+            lg, _, _ = prefill(prompts[nm], i, True)  # (the head over the prompt's rows too)
+            eng.snapshot(i)  # the state the plain decode step goes back to
+            ln.append(len(prompts[nm]))
+            first.append(int(lg.argmax()))
+            st.append(st[-1] + k + 1)
+        ids = [x for i, nm in enumerate(group)
+               for x in [first[i]] + [prompts[nm][(31 * i + 7 * j) % ln[i]] for j in range(1, k + 1)]]
+        pos = [p for i in range(B) for p in range(ln[i], ln[i] + k + 1)]
+
+        def calls():
+            d = eng.step(first, ln, slots, list(range(B + 1))).clone()  # plain decode, one row a sequence
+            for i in slots:
+                eng.restore(i)
+            v = eng.verify(ids, pos, slots, st).clone()
+            h1 = eng.mtp_step(ids[1:] + ids[:1], pos, slots, st, list(range(len(ids))), True, False).clone()
+            h2 = eng.mtp_step([int(x) for x in h1.argmax(-1).tolist()], [x + k + 1 for x in ln], slots,
+                              list(range(B + 1)), list(range(B)), False, False).clone()
+            eng.commit([0] * B)  # nothing kept: the state before the verify
+            return [d, v, h1, h2]
+
+        for x in PATCHES:
+            eng.patch(x, False)
+        ref_o = calls()
+        for x in PATCHES:
+            eng.patch(x, True)
+        bad = []
+        for r in range(6):
+            got = calls()
+            bad += [f"run {r + 1} {w}" for w, x, y in zip(("decode", "verify", "head", "head1"), got, ref_o)
+                    if not torch.equal(x, y)]
+        say(qlog.ok if not bad else qlog.warn, f"spec replay B={B} k={k}",
+            f"decode {B} · verify {B * (k + 1)} · head {B * (k + 1)} + {B} rows: 6 runs with {a.patch_after or '-'} on "
+            f"== eager (off), logits bitwise" if not bad else "differ: " + " · ".join(bad))
 # 6. wide verify: one step of W sequences × (k + 1) rows == each sequence alone, bitwise (two rounds)
 if "wide" in a.cases:
     W = a.wide

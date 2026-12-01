@@ -3,9 +3,11 @@
 #include <chrono>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 
+#include "kernels/misc/p380_pdl.cuh"
 #include "kernels/mtp/mtp.h"
 #include "model/patches.h"
 
@@ -34,6 +36,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     rdma_ = std::make_unique<RdmaAR>(c.rank, c.head_ip, c.port + 1, size_t(8192) * kHidden);
   const Weights& W = *w_;
   qsa_rope_set(QsaRope{c.yarn_factor, kQsaOrigPos, c.yarn_ramp, c.ctx});  // RoPE table of every QSA layer + MTP head
+  pblk_ = dalloc<void*>(pblk_bytes() / sizeof(void*));  // (layout: model.h pblk_)
 
   {  // embedding half (vocab rows of this rank)
     auto b = W.slice(kP + "embed_tokens.weight");
@@ -59,12 +62,14 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
       l->gdn.out = lin_upload(W, {a + "out_proj.weight"});
     }
     l->moe = moe_upload(W, i);
+    void** pl = pblk_ + size_t(c.slots) * (2 + 3 * i);  // this layer's pointer arrays (B ≤ slots entries each)
     if (l->qsa) {
       l->d_qc = dalloc<QsaCache>(c.slots);
-      l->d_qp = dalloc<QsaCache*>(c.max_rows);
+      l->d_qp = reinterpret_cast<QsaCache**>(pl);
     } else {
       l->d_gst = dalloc<GdnState>(c.slots);
-      l->d_gp = dalloc<GdnState*>(c.max_rows);
+      l->d_gp = reinterpret_cast<GdnState**>(pl);
+      l->d_rp = reinterpret_cast<GdnRec**>(pl + c.slots), l->d_pp = reinterpret_cast<GdnRec**>(pl + 2 * c.slots);
     }
     L_.push_back(std::move(l));
   }
@@ -135,7 +140,14 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   // per-step PLE conv-state pointers. Allocated here, not on the first step: dalloc's memset runs on the legacy
   // stream, which does not order with s_ (non-blocking) — a lazily allocated array could be zeroed after the step's
   // copy into it (the first prefill then read address 0: Xid 31, 2026-11-11/12)
-  d_pc_ = dalloc<bf16*>(c.max_rows);
+  d_pc_ = reinterpret_cast<bf16**>(pblk_);
+  d_npend_ = reinterpret_cast<int*>(pblk_ + c.slots);
+  // P201: pinned mirrors of the decode path's input arrays (the MTP head's: mtp_upload)
+  for (auto& e : in_ev_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+  const size_t GR = std::min<size_t>(kGraphRows, R);  // batch-mode calls have ≤ GR rows
+  in_add(pblk_, pblk_bytes());
+  in_add(d_ids_, GR * 4), in_add(d_pos_, GR * 4), in_add(d_prev_, GR * 8), in_add(d_seq_, (GR + 1) * 4);
+  in_add(d_rp_, GR * 24);
   if (c.mtp) mtp_upload();
   CUDA_CHECK(cudaDeviceSynchronize());
   w_->drop_cache();  // readahead left shard pages behind
@@ -476,8 +488,116 @@ size_t Engine::kv_pool_init(double reserve_gib, double rank0_gib, double max_gib
 
 // every bf16 all-reduce goes through here, in the same order on both ranks
 void Engine::ar(bf16* p, size_t n, cudaStream_t s) {
-  if (rdma_ && patch::on(patch::rdma_ar)) rdma_->all_reduce_bf16(p, n, s);
+  if (rdma_ && patch::on(patch::rdma_ar))
+    rdma_->all_reduce_bf16(p, n, s, p380::on(int(n / kHidden)));  // P380: decode-path calls as programmatic dependents
   else comm_->all_reduce_bf16(p, n, s);
+}
+
+// ---- P201 step_graph: inputs through pinned mirrors, graphs per key (model.h) --------------------------------------
+void Engine::in_add(void* d, size_t n) {
+  InArr a;
+  a.d = static_cast<uint8_t*>(d), a.n = n;
+  for (auto& h : a.h) CUDA_CHECK(cudaHostAlloc(reinterpret_cast<void**>(&h), n, cudaHostAllocDefault));
+  in_.push_back(a);
+}
+
+void Engine::up(void* d, const void* h, size_t n) {
+  if (!n) return;
+  uint8_t* p = static_cast<uint8_t*>(d);
+  if (batch_)
+    for (auto& a : in_) {
+      if (p < a.d || p + n > a.d + a.n) continue;
+      if (!in_open_) {  // a new set: this mirror's previous copies (kInBufs sets ago) must have run
+        CUDA_CHECK(cudaEventSynchronize(in_ev_[in_k_]));
+        in_open_ = true;
+      }
+      const size_t o = size_t(p - a.d);
+      std::memcpy(a.h[in_k_] + o, h, n);
+      a.lo = std::min(a.lo, o), a.hi = std::max(a.hi, o + n);
+      return;
+    }
+  up_send();  // (writes of the open set go first: stream order = call order)
+  CUDA_CHECK(cudaMemcpyAsync(d, h, n, cudaMemcpyHostToDevice, s_));  // plain mode, or an array without a mirror
+}
+
+// The written span of each array (the bytes between two writes of one set are entries no reader of this call uses:
+// every array a call reads it writes itself first)
+void Engine::up_send() {
+  if (!in_open_) return;
+  for (auto& a : in_)
+    if (a.hi > a.lo) {
+      CUDA_CHECK(cudaMemcpyAsync(a.d + a.lo, a.h[in_k_] + a.lo, a.hi - a.lo, cudaMemcpyHostToDevice, s_));
+      a.lo = ~size_t(0), a.hi = 0;
+    }
+  CUDA_CHECK(cudaEventRecord(in_ev_[in_k_], s_));
+  in_k_ = (in_k_ + 1) % kInBufs, in_open_ = false;
+}
+
+void Engine::dcopy(const std::vector<CopyJob>& jobs) {
+  if (batch_ && !jobs.empty()) return copy_jobs(jobs, s_, p380::on(1));
+  for (const auto& j : jobs) CUDA_CHECK(cudaMemcpyAsync(j.dst, j.src, j.bytes, cudaMemcpyDeviceToDevice, s_));
+}
+
+bool Engine::batch_ok(int M, int B) const {
+  return patch::on(patch::step_graph) && !prof_on_ && M <= kGraphRows && B <= c_.slots;
+}
+
+// First sight of a key: eager (one-time kernel setups stay outside a capture); second: captured part by part, then
+// launched; later: replayed. Every launch of the enqueue is sized by the key, so the graph replays any call of that key.
+// Parts (P383) launch back to back: the host launches part p + 1 while the GPU runs part p, so only the first part's
+// launch keeps the GPU waiting (a ~900-node verify graph's launch: ~0.4 ms of host time).
+void Engine::graph_run(const std::vector<long>& key, int nparts, const std::function<void(int)>& part) {
+  auto it = std::find_if(gr_.begin(), gr_.end(), [&](const GEnt& g) { return g.key == key; });
+  if (it == gr_.end()) {
+    if (gr_.size() >= kGraphCap) {  // least recently used out (a launch in flight completes first)
+      auto lru = std::min_element(gr_.begin(), gr_.end(), [](const GEnt& a, const GEnt& b) { return a.used < b.used; });
+      for (cudaGraphExec_t x : lru->ex) CUDA_CHECK(cudaGraphExecDestroy(x));
+      gr_.erase(lru);
+    }
+    gr_.push_back(GEnt{key, {}, ++gtick_, false});
+    for (int p = 0; p < nparts; p++) part(p);
+    return;
+  }
+  it->used = ++gtick_;
+  if (!it->made) {
+    for (int p = 0; p < nparts; p++) {
+      cudaGraph_t g = nullptr;
+      cudaGraphExec_t x = nullptr;
+      CUDA_CHECK(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
+      part(p);
+      CUDA_CHECK(cudaStreamEndCapture(s_, &g));
+      CUDA_CHECK(cudaGraphInstantiate(&x, g, 0));
+      CUDA_CHECK(cudaGraphDestroy(g));
+      it->ex.push_back(x);
+    }
+    it->made = true;
+  }
+  for (cudaGraphExec_t x : it->ex) CUDA_CHECK(cudaGraphLaunch(x, s_));
+}
+
+// P383 graph_split: the target step's graph cut before layers Q38_GRAPH_SPLIT ("a,b,…", increasing, 0 < x < 48;
+// default "2": a first part of the embedding and two layers, its launch ~20 µs; the rest launches under it)
+const std::vector<int>& Engine::graph_bounds() const {
+  static const std::vector<int> cut = [] {
+    std::vector<int> c;
+    const char* e = std::getenv("Q38_GRAPH_SPLIT");
+    const std::string t = e ? e : "2";
+    for (size_t i = 0; i <= t.size();) {
+      const size_t j = std::min(t.find(',', i), t.size());
+      const int L = j > i ? std::atoi(t.substr(i, j - i).c_str()) : 0;
+      if (L > (c.empty() ? 0 : c.back()) && L < kLayers) c.push_back(L);
+      i = j + 1;
+    }
+    return c;
+  }();
+  static const std::vector<int> whole{0, kLayers};
+  static const std::vector<int> parts = [] {
+    std::vector<int> b{0};
+    b.insert(b.end(), cut.begin(), cut.end());
+    b.push_back(kLayers);
+    return b;
+  }();
+  return patch::on(patch::graph_split) ? parts : whole;
 }
 
 void Engine::set_prof(bool on) { prof_on_ = on; }
@@ -567,7 +687,7 @@ void Engine::media_src(int s, const bf16* emb, int rows) {
 }
 
 const int* Engine::rope_rows(const std::vector<int>& pos, const std::vector<int>& slot,
-                             const std::vector<int>& seq_start) {
+                             const std::vector<int>& seq_start, int* dst) {
   bool any = false;
   for (int sl : slot) any = any || !mr_[sl].empty() || mdelta_[sl] != 0;
   if (!any) return nullptr;
@@ -586,8 +706,9 @@ const int* Engine::rope_rows(const std::vector<int>& pos, const std::vector<int>
       if ((pos[j] & 3) == 3) at(pos[j] - 3, &h[6 * j + 3]);
     }
   }
-  CUDA_CHECK(cudaMemcpyAsync(d_rp_, h.data(), h.size() * 4, cudaMemcpyHostToDevice, s_));
-  return d_rp_;
+  if (!dst) dst = d_rp_;
+  up(dst, h.data(), h.size() * 4);
+  return dst;
 }
 
 int Engine::media_rows(const std::vector<int>& pos, const std::vector<int>& slot, const std::vector<int>& seq_start) {
@@ -608,8 +729,8 @@ int Engine::media_rows(const std::vector<int>& pos, const std::vector<int>& slot
     }
   }
   if (rows.empty()) return 0;
-  CUDA_CHECK(cudaMemcpyAsync(d_mrow_, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_msrc_, src.data(), src.size() * sizeof(void*), cudaMemcpyHostToDevice, s_));
+  up(d_mrow_, rows.data(), rows.size() * 4);
+  up(d_msrc_, src.data(), src.size() * sizeof(void*));
   return int(rows.size());
 }
 
@@ -628,6 +749,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
                  row, id, M, kMaxSnaps);
   const int R = all_logits ? M : B;
   if (R > c_.logit_rows) qlog::fail("step", "logits rows %d > %d (prefill chunks use all_logits=false)", R, c_.logit_rows);
+  if (B > c_.slots) qlog::fail("step", "%d sequences > %d slots", B, c_.slots);
   for (int b = 0; b < B; b++) {
     if (pool_ && pos[seq_start[b]] < kv_floor_[slot[b]])  // below it the caches may be another slot's too (read-only)
       qlog::fail("step", "slot %d writes position %d below its shared caches (%d)", slot[b], pos[seq_start[b]],
@@ -653,10 +775,11 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       h.push_back(ids[j]);
     }
   }
-  CUDA_CHECK(cudaMemcpyAsync(d_ids_, ids.data(), M * 4, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_pos_, pos.data(), M * 4, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_prev_, prev.data(), M * 8, cudaMemcpyHostToDevice, s_));
-  CUDA_CHECK(cudaMemcpyAsync(d_seq_, seq_start.data(), (B + 1) * 4, cudaMemcpyHostToDevice, s_));
+  FlagScope batch(batch_, batch_ok(M, B));  // P201: the inputs below as one copy per array
+  up(d_ids_, ids.data(), M * 4);
+  up(d_pos_, pos.data(), M * 4);
+  up(d_prev_, prev.data(), M * 8);
+  up(d_seq_, seq_start.data(), (B + 1) * 4);
   const int* rp = rope_rows(pos, slot, seq_start);  // images / videos: mRoPE positions (null: text)
   const int n_media = media_rows(pos, slot, seq_start);
   // per-layer state pointers for the B sequences of this step
@@ -669,26 +792,26 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       if (l.qsa) qp[b] = l.d_qc + slot[b];
       else gp[b] = l.d_gst + slot[b];
     }
-    if (l.qsa) CUDA_CHECK(cudaMemcpyAsync(l.d_qp, qp.data(), B * sizeof(void*), cudaMemcpyHostToDevice, s_));
-    else CUDA_CHECK(cudaMemcpyAsync(l.d_gp, gp.data(), B * sizeof(void*), cudaMemcpyHostToDevice, s_));
+    if (l.qsa) up(l.d_qp, qp.data(), B * sizeof(void*));
+    else up(l.d_gp, gp.data(), B * sizeof(void*));
     if (spec_ && !l.qsa) {
       std::vector<GdnRec*> rp(B), pp(B);
       for (int b = 0; b < B; b++) {
         const int par = p20 ? slots_[slot[b]]->gdn_par : 1;  // without P020 always parity 0
         rp[b] = l.d_rec + 2 * slot[b] + (par ^ 1), pp[b] = l.d_rec + 2 * slot[b] + par;
       }
-      CUDA_CHECK(cudaMemcpyAsync(l.d_rp, rp.data(), B * sizeof(void*), cudaMemcpyHostToDevice, s_));
-      if (p20) CUDA_CHECK(cudaMemcpyAsync(l.d_pp, pp.data(), B * sizeof(void*), cudaMemcpyHostToDevice, s_));
+      up(l.d_rp, rp.data(), B * sizeof(void*));
+      if (p20) up(l.d_pp, pp.data(), B * sizeof(void*));
     }
   }
   if (p20) {  // pending rows per sequence (consumed by this verify), then the new records become the pending parity
     std::vector<int> np(B);
     for (int b = 0; b < B; b++) np[b] = slots_[slot[b]]->gdn_pn;
-    CUDA_CHECK(cudaMemcpyAsync(d_npend_, np.data(), B * sizeof(int), cudaMemcpyHostToDevice, s_));
+    up(d_npend_, np.data(), B * sizeof(int));
     for (int b = 0; b < B; b++) slots_[slot[b]]->gdn_par ^= 1, slots_[slot[b]]->gdn_pn = 0;
   }
   for (int b = 0; b < B; b++) pc[b] = slots_[slot[b]]->ple_conv;
-  CUDA_CHECK(cudaMemcpyAsync(d_pc_, pc.data(), B * sizeof(void*), cudaMemcpyHostToDevice, s_));
+  up(d_pc_, pc.data(), B * sizeof(void*));
 
   // P002 only for chunks above one kernel call: two lanes read every weight twice (the MoE reads ~all experts at
   // these M), which outweighs the hidden all-reduces for smaller chunks (next turn 130K + 6,695: 1,644 → 1,558 ms
@@ -723,8 +846,12 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       }
       if (cur < bounds[li + 1]) rows(cur, bounds[li + 1] - cur);
     }
-    CUDA_CHECK(cudaMemcpyAsync(d_seqs_, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice, s_));
+    up(d_seqs_, hs.data(), hs.size() * 4);
   }
+  up_send();  // (also what the caller left in the open set, e.g. spec_round's row layout)
+  // P201: decode-path steps from a graph per shape (logits gather after it). Without all logits the head copies each
+  // sequence's last row (addresses from seq_start): only one row a sequence keeps that fixed.
+  const bool graph = batch_ && !taps && sn.empty() && n_media == 0 && !overlap && !split_attn && (all_logits || M == B);
   auto by_pieces = [&](int o, int n, int gi, const std::function<void(int, int, const int*)>& run) {
     for (auto& p : pieces)
       if (p.r0 >= o && p.r0 < o + n) {
@@ -733,7 +860,10 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       }
   };
   nmark_ = 0;
-  auto enqueue = [&] {
+  // layers [L0, L1) of the forward: the embedding with the first, the final mixer and the head with the last (P383
+  // graph parts; the P002 / P008 lanes run whole: never in a graph)
+  auto enqueue = [&](int L0, int L1) {
+  if (L0 == 0) {
   qlog::where_layer() = -1;
   mark("start");
   // embedding → 4 streams
@@ -745,6 +875,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   hc_expand(part_, X_, hlf, s_);
   if (hlf < M) hc_expand(part_ + size_t(hlf) * kHidden, X_ + size_t(hlf) * 10240, M - hlf, s_);
   mark("hc");
+  }
 
   // One lane = rows [off, off+n) of the step. Normal path: one lane with all rows. P002 ar_overlap (prefill, one
   // sequence): two lanes (halves); compute stays on s_ in order (kernel workspaces are shared), all-reduces go to cs_
@@ -867,7 +998,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     mark("AR.wait");
   } else if (!overlap) {
     const Lane all{0, M, d_seq_, B};
-    for (int i = 0; i < kLayers; i++) {
+    for (int i = L0; i < L1; i++) {
       if (i == 1) ple_part(all, false);
       attn_part(i, all, i > 1);
       ar(part_, size_t(M) * kHidden, s_);
@@ -916,6 +1047,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     for (int k = 0; k < 2; k++) CUDA_CHECK(cudaStreamWaitEvent(s_, ev_bo_[k]));
     mark("AR");
   }
+  if (L1 == kLayers) {
   if (taps) mark("taps");
   hc_combine_mix(final_, X_, bo_, inj_m_, y_, nullptr, hlf, s_);
   if (hlf < M)
@@ -923,21 +1055,33 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
                    y_ + size_t(hlf) * kHidden, nullptr, M - hlf, s_);
   mark("hc");
   if (taps) tap_copy("y", y_, size_t(M) * kHidden);
-  head_enqueue(M, B, seq_start, all_logits, false);
+  head_compute(M, B, seq_start, all_logits, false);
+  }
   };
-  enqueue();
-  return head_finish(all_logits ? M : B);
+  if (graph) {
+    const int maxp = *std::max_element(pos.begin(), pos.end());
+    const std::vector<int>& b = graph_bounds();  // P383: parts cut before these layers
+    graph_run({0, M, B, all_logits, spec_, p20, sparse_, pen_B_, rp != nullptr, qsa_core_cluster(M, B, maxp),
+               patch::hash()},
+              int(b.size()) - 1, [&](int p) { enqueue(b[p], b[p + 1]); });
+  } else {
+    enqueue(0, kLayers);
+  }
+  head_gather(R, false);
+  return head_finish(R);
 }
 
 // lm_head over y_ (all M rows, or the last row of each sequence) → fp32 logits gathered on both ranks (stream work
-// only, graph-capturable); head_finish ends the step (sync, profile accounting). Shared by the target step and the head.
-void Engine::head_enqueue(int M, int B, const std::vector<int>& seq_start, bool all_logits, bool draft) {
+// only; head_compute graph-capturable); head_finish ends the step (sync, profile accounting). Shared by the target step
+// and the head.
+void Engine::head_compute(int M, int B, const std::vector<int>& seq_start, bool all_logits, bool draft) {
   const int R = all_logits ? M : B;
   const bf16* yl = y_;
   if (!all_logits) {  // last row of each sequence only
+    std::vector<CopyJob> rows(B);
     for (int b = 0; b < B; b++)
-      CUDA_CHECK(cudaMemcpyAsync(ylast_ + size_t(b) * kHidden, y_ + size_t(seq_start[b + 1] - 1) * kHidden,
-                                 kHidden * sizeof(bf16), cudaMemcpyDeviceToDevice, s_));
+      rows[b] = {ylast_ + size_t(b) * kHidden, y_ + size_t(seq_start[b + 1] - 1) * kHidden, kHidden * sizeof(bf16)};
+    dcopy(rows);
     yl = ylast_;
   }
   // P006: the MTP head's passes read the quantized copy (draft logits only — the accept test keeps them as q)
@@ -948,8 +1092,12 @@ void Engine::head_enqueue(int M, int B, const std::vector<int>& seq_start, bool 
   if (pen_B_ > 0 && !draft)
     penalize_rows(mine, kVocabHalf, c_.rank * kVocabHalf, kVocabHalf, kVocab, R, d_pst_, d_qst_, d_drafts_, pen_B_,
                   d_pen_, s_);
-  if (sparse_) {  // P019: each rank's top candidates per row, exchanged (R × 520 B per rank); the half stays in mine
-    sample_cands(mine, R, kVocabHalf, c_.rank * kVocabHalf, cand_send_, s_);
+  if (sparse_) sample_cands(mine, R, kVocabHalf, c_.rank * kVocabHalf, cand_send_, s_);  // P019: this rank's top candidates
+}
+
+void Engine::head_gather(int R, bool draft) {
+  float* mine = lg_half_ + size_t(c_.rank) * R * kVocabHalf;
+  if (sparse_) {  // P019: the candidate records exchanged (R × 520 B per rank); the half stays in mine
     comm_->all_gather_f32(reinterpret_cast<const float*>(cand_send_), reinterpret_cast<float*>(cand_recv_),
                           size_t(R) * kSparseRec * 2, s_);
   } else {
@@ -971,6 +1119,7 @@ void Engine::gather_full(int R) {
 
 const float* Engine::head_finish(int R) {
   last_rows_ = R;
+  if (nosync_) return lg_;  // P201 inside a round: the caller reads results later (profile mode never gets here)
   CUDA_CHECK(cudaStreamSynchronize(s_));
   if (prof_on_ && nmark_ > 1) {
     for (size_t k = 1; k < nmark_; k++) {

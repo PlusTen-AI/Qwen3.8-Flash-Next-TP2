@@ -26,6 +26,7 @@
 
 #include "core/log.h"
 #include "model/patches.h"
+#include "kernels/misc/p380_pdl.cuh"
 
 namespace cg = cooperative_groups;
 
@@ -95,8 +96,9 @@ __global__ void __launch_bounds__(kThreads) gdn_core_kernel(const bf16* __restri
                                                             const int* __restrict__ seq_start, GdnW w,
                                                             GdnRec* const* __restrict__ recs,
                                                             GdnRec* const* __restrict__ pend,
-                                                            const int* __restrict__ npend) {
+                                                            const int* __restrict__ npend, int pdl) {
   static_assert(SPEC || !PEND, "PEND needs SPEC");
+  if (pdl) p380::enter();  // P380: launched early behind the projection, waits for it here
   constexpr int R = 128 / NC, RW = R / kWarps, CH = 256 + R;  // rows per CTA / per warp, conv channels per CTA
   static_assert(RW % 4 == 0 && R % kWarps == 0 && R % 8 == 0, "split");
   __shared__ __align__(16) bf16 xs[kTC + 3][CH];  // pre-conv x(t0−3 … t0+n−1) of the CTA's channels (q | k | v rows)
@@ -419,17 +421,20 @@ __global__ void __launch_bounds__(kThreads) gdn_commit_kernel(GdnState* const* _
 
 template <bool SPEC, bool PEND = false>
 void launch_core(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16* core, bf16* o, GdnState* const* states,
-                 GdnRec* const* recs, const int* seq_start, int B, cudaStream_t s, GdnRec* const* pend = nullptr,
+                 GdnRec* const* recs, const int* seq_start, int B, int M, cudaStream_t s, GdnRec* const* pend = nullptr,
                  const int* npend = nullptr) {
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(8 * 3 * kNC, B);
   cfg.blockDim = dim3(kThreads);
   cfg.stream = s;
-  cudaLaunchAttribute at[1];
+  const int pdl = p380::on(M) ? 1 : 0;  // P380
+  cudaLaunchAttribute at[2];
   at[0].id = cudaLaunchAttributeClusterDimension;
   at[0].val.clusterDim.x = 3 * kNC, at[0].val.clusterDim.y = 1, at[0].val.clusterDim.z = 1;
+  at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[1].val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = at;
-  cfg.numAttrs = 1;
+  cfg.numAttrs = pdl ? 2 : 1;
   if constexpr (PEND) {  // P020: pending k | e^g in dynamic smem (static 45.4 KiB + 8.25 KiB > 48 KiB: opt-in once)
     static const bool attr = [] {
       CUDA_CHECK(cudaFuncSetAttribute(gdn_core_kernel<kNC, SPEC, PEND>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -440,7 +445,7 @@ void launch_core(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16* core, bf
     cfg.dynamicSmemBytes = kPendSmem;
   }
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, gdn_core_kernel<kNC, SPEC, PEND>, qkvz, ba, core, o, states, seq_start, w, recs,
-                                pend, npend));
+                                pend, npend, pdl));
 }
 
 #include "kernels/gdn/p005_gdn_fast_prefill.cuh"  // P005 gdn_fast_prefill: warp-specialised long-T variant
@@ -515,7 +520,7 @@ void gdn_core_tap(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16* core, b
     gdn_core_p005(w, qkvz, ba, core, o, states, seq_start, B, s);
     return;
   }
-  launch_core<false>(w, qkvz, ba, core, o, states, nullptr, seq_start, B, s);
+  launch_core<false>(w, qkvz, ba, core, o, states, nullptr, seq_start, B, M, s);
 }
 
 size_t gdn_rec_bytes() {
@@ -535,7 +540,7 @@ void gdn_core_spec(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16* core, 
                    GdnRec* const* recs, const int* seq_start, int B, int M, cudaStream_t s) {
   if (B <= 0) return;
   if (M > B * kGdnRecRows) qlog::fail("gdn", "gdn_core_spec: %d rows > %d sequences × %d", M, B, kGdnRecRows);
-  launch_core<true>(w, qkvz, ba, core, nullptr, states, recs, seq_start, B, s);
+  launch_core<true>(w, qkvz, ba, core, nullptr, states, recs, seq_start, B, M, s);
 }
 
 void gdn_core_spec_pending(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16* core, GdnState* const* states,
@@ -543,7 +548,7 @@ void gdn_core_spec_pending(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16
                            int M, cudaStream_t s) {
   if (B <= 0) return;
   if (M > B * kGdnRecRows) qlog::fail("gdn", "gdn_core_spec_pending: %d rows > %d sequences × %d", M, B, kGdnRecRows);
-  launch_core<true, true>(w, qkvz, ba, core, nullptr, states, recs, seq_start, B, s, pend, npend);
+  launch_core<true, true>(w, qkvz, ba, core, nullptr, states, recs, seq_start, B, M, s, pend, npend);
 }
 
 void gdn_commit(GdnState* const* states, GdnRec* const* recs, const int* n, int L, int B, cudaStream_t s) {

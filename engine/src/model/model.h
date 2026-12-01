@@ -19,6 +19,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/hc/hc.h"
 #include "kernels/linear/linear.h"
+#include "kernels/misc/copy.h"
 #include "kernels/moe/moe.h"
 #include "kernels/qsa/qsa.h"
 #include "kernels/sample/sample.h"
@@ -255,8 +256,54 @@ class Engine {
   GdnState** d_cst_ = nullptr;                       // commit: [36 · slots] states, records, [slots] n
   GdnRec** d_crec_ = nullptr;
   int* d_n_ = nullptr;
-  void head_enqueue(int M, int B, const std::vector<int>& seq_start, bool all_logits, bool draft);
+  // the head in two parts: lm_head + penalties (+ P019 candidates), then the logits gather and the rows' assembly
+  // (P201: the first inside a step's graph, the gather after it — any gather transport, captured or not)
+  void head_compute(int M, int B, const std::vector<int>& seq_start, bool all_logits, bool draft);
+  void head_gather(int R, bool draft);
   const float* head_finish(int R);
+  // ---- P201 step_graph ----------------------------------------------------------------------------------------------
+  // Decode-path calls (≤ kGraphRows rows, B ≤ slots): their host inputs go through pinned mirrors of the device arrays
+  // (up() writes the mirror, up_send() copies each array's written span in one copy; kInBufs mirror sets in turn, a set
+  // reused only after its copies ran) and their kernels run as a CUDA graph per key (graph_run: first sight eager,
+  // second captured, then replayed; kGraphCap kept, least recently used out). Outside batch mode up() is the plain
+  // cudaMemcpyAsync. A replayed graph reads only device memory; its launches are sized by the key alone.
+  static constexpr int kGraphRows = 128, kInBufs = 8;
+  static constexpr size_t kGraphCap = 256;
+  struct InArr {
+    uint8_t* d = nullptr;
+    size_t n = 0;
+    uint8_t* h[kInBufs] = {};
+    size_t lo = ~size_t(0), hi = 0;  // written span of the current set
+  };
+  std::vector<InArr> in_;
+  cudaEvent_t in_ev_[kInBufs] = {};
+  int in_k_ = 0;
+  bool in_open_ = false;  // the current mirror set holds data not yet sent
+  bool batch_ = false;    // up() writes mirrors (P201)
+  bool nosync_ = false;   // P201 inside a speculative round: head_finish leaves the stream running (results read later)
+  void in_add(void* d, size_t n);             // register a device input array (mirrored: its first n bytes)
+  void up(void* d, const void* h, size_t n);  // host → device input
+  void up_send();                             // batch mode: the written spans, one copy per array
+  bool batch_ok(int M, int B) const;          // P201 on, decode-path size, no profile marks
+  struct GEnt {
+    std::vector<long> key;
+    std::vector<cudaGraphExec_t> ex;  // the parts in launch order
+    long used = 0;
+    bool made = false;
+  };
+  std::vector<GEnt> gr_;
+  long gtick_ = 0;
+  void graph_run(const std::vector<long>& key, int nparts, const std::function<void(int)>& part);
+  const std::vector<int>& graph_bounds() const;  // P383: the target step's graph parts as layer bounds {0, …, 48}
+  // P023 in batch mode: the last rows' source rows, positions, seq_start {0 … B} and RoPE rows, sent before the pass
+  int *d_src2_ = nullptr, *d_pos2_ = nullptr, *d_seq3_ = nullptr, *d_rp2_ = nullptr;
+  // the per-step pointer arrays, `slots` entries each, in one block (one copy a step): d_pc_ · d_npend_ · per layer its
+  // QSA cache or GDN state pointers, verify records, pending records · the MTP layer's QSA cache pointers
+  void** pblk_ = nullptr;
+  size_t pblk_bytes() const { return sizeof(void*) * size_t(c_.slots) * (3 + 3 * kLayers); }
+  void sample_keys(const std::vector<SpecSeq*>& q, uint64_t xr, const std::vector<uint64_t>& ctr, bool min_p);
+  // device-to-device copies of a round (per sequence): batch mode one copy_jobs launch, else one cudaMemcpyAsync each
+  void dcopy(const std::vector<CopyJob>& jobs);
   EngineCfg c_;
   std::unique_ptr<Weights> w_;
   std::unique_ptr<Comm> comm_;
@@ -283,7 +330,8 @@ class Engine {
   int* d_mrow_ = nullptr;                // [max_rows] step rows that take a media embedding
   const bf16** d_msrc_ = nullptr;        // [max_rows] their sources (rank 0)
   // rp rows for a call (qsa.h qsa_core): null when no sequence of it has RoPE positions; else uploaded to d_rp_
-  const int* rope_rows(const std::vector<int>& pos, const std::vector<int>& slot, const std::vector<int>& seq_start);
+  const int* rope_rows(const std::vector<int>& pos, const std::vector<int>& slot, const std::vector<int>& seq_start,
+                       int* dst = nullptr);  // dst: d_rp_ when null
   // media rows of a target step: (row, source) pairs uploaded; returns their count (the MTP head embeds media
   // placeholders as tokens: giving it the media embeddings changed nothing, 3.27 → 3.24 tokens a round)
   int media_rows(const std::vector<int>& pos, const std::vector<int>& slot, const std::vector<int>& seq_start);

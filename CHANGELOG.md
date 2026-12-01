@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.6 — 2026-12-01
+- Decode rounds (P201 step_graph, P380 dec_pdl, P383 graph_split, on by default): the verify step and the MTP head passes run from CUDA graphs (one per shape, the verify graph in two parts so its launch hides under the GPU), their host inputs go as one copy per array and a round's per-sequence copies as one kernel (was ~200 small copies a round), a round waits on the host only for the accept and the drafts, and the step's remaining plain launches (decode linears, GDN core, small all-reduces, the head's small kernels) start as programmatic dependents — a round at 8K, depth 4: 35.8 → 33.6 ms alone, 59.1 → 57.9 ms four at once; the same output, bit for bit.
+
 ## 0.1.5 — 2026-12-01
 - Settings the engine would stop on are refused at start: `server.slots × (server.draft_depth + 1)` over 128 verify rows, `server.slots` over 16, or `draft_depth` outside 1 … 15.
 - Up to 16 slots at the default draft depth 4 (was 12; the default stays 8): a round's verify step takes up to 128 rows (was 64) — above 64 it runs the prefill kernels, every sequence's logits bitwise as verified alone; the logits buffers take ~0.18 GiB more on each node (the KV pool that much less).

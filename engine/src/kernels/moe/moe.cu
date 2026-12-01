@@ -39,6 +39,7 @@
 #include "kernels/moe/moe.h"
 #include "core/log.h"
 #include "model/patches.h"
+#include "kernels/misc/p380_pdl.cuh"
 
 namespace q38 {
 
@@ -1127,7 +1128,8 @@ void moe_forward(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, 
 }
 
 namespace {
-__global__ void k_silu_mul(const bf16* gu, bf16* h, int M, int n) {
+__global__ void k_silu_mul(const bf16* gu, bf16* h, int M, int n, int pdl) {
+  if (pdl) p380::enter();  // P380
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < M * n; i += gridDim.x * blockDim.x) {
     const int m = i / n, j = i % n;
     h[i] = silu_mul(__bfloat162float(gu[size_t(m) * 2 * n + j]), __bfloat162float(gu[size_t(m) * 2 * n + n + j]));
@@ -1136,7 +1138,8 @@ __global__ void k_silu_mul(const bf16* gu, bf16* h, int M, int n) {
 }  // namespace
 
 void moe_silu_mul(const bf16* gu, bf16* h, int M, int n, cudaStream_t s) {
-  k_silu_mul<<<cdiv(M * n, 256), 256, 0, s>>>(gu, h, M, n);
+  const bool pdl = p380::on(M);
+  p380::launch(pdl, k_silu_mul, dim3(cdiv(M * n, 256)), dim3(256), 0, s, gu, h, M, n, int(pdl));
   CUDA_CHECK(cudaGetLastError());
 }
 

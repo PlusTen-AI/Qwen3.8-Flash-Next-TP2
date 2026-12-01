@@ -73,6 +73,7 @@ struct Args {
   size_t stride;     // bulk bytes per parity buffer
   Ctl* ctl;
   long long timeout_ns;
+  int pdl;           // P380: launched as a programmatic dependent (LL / fused): griddepcontrol.wait first
   __device__ size_t send_off(int p) const { return kBulk + size_t(p) * stride; }
   __device__ size_t recv_off(int p) const { return kBulk + size_t(2 + p) * stride; }
   __device__ Hdr* hdr() const { return reinterpret_cast<Hdr*>(base); }
@@ -220,6 +221,9 @@ __device__ __forceinline__ uint2 ld_line_data(const bf16* buf, size_t i, size_t 
 // Block b owns lines [b·per, …) and rings its own doorbell(s) (chunk b, or 2 chunks — one per rail — for a single
 // block): no cross-block sync before sending; each block then polls exactly the lines it sent.
 __global__ void __launch_bounds__(kThreads) k_ll(Args a) {
+  // P380: launched early behind the kernel that wrote buf — wait for it before anything (its dependents then launch
+  // where they did before: at this call's start)
+  if (a.pdl) asm volatile("griddepcontrol.wait;" ::: "memory");
   // let a programmatic dependent launch now: it waits for this grid's completion (griddepcontrol.wait) before reading
   // the result, but can stream its own weights while this one waits on the network (P015; no effect otherwise)
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -283,6 +287,7 @@ __global__ void __launch_bounds__(kThreads) k_ll(Args a) {
 // mid-size calls: one kernel; block k owns chunk k — its own WRITE, so the NIC starts on a slice as soon as its writes
 // have drained (no cross-block sync); chunks alternate rails; a block adds exactly what it copied (in place is safe)
 __global__ void __launch_bounds__(kThreads) k_fused(Args a) {
+  if (a.pdl) asm volatile("griddepcontrol.wait;" ::: "memory");  // P380 (as k_ll)
   // let a programmatic dependent launch now: it waits for this grid's completion (griddepcontrol.wait) before reading
   // the result, but can stream its own weights while this one waits on the network (P015; no effect otherwise)
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -684,8 +689,16 @@ RdmaAR::~RdmaAR() {
 int RdmaAR::rails() const { return d_->nr; }
 size_t RdmaAR::max_elems() const { return d_->max_elems; }
 
-void RdmaAR::all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s) {
+void RdmaAR::all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s, bool pdl) {
   Impl& I = *d_;
+  // P380: the LL and fused kernels as programmatic dependents of the kernel before them
+  cudaLaunchAttribute at[1];
+  at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at[0].val.programmaticStreamSerializationAllowed = 1;
+  auto one = [&](void (*k)(Args), int grid, const Args& a) {
+    cudaLaunchConfig_t cfg{dim3(grid), dim3(kThreads), 0, s, at, a.pdl ? 1u : 0u};
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, k, a));
+  };
   for (size_t o = 0; o < n; o += I.max_elems) {
     Args a{};
     a.buf = buf + o, a.n = std::min(I.max_elems, n - o);
@@ -701,14 +714,16 @@ void RdmaAR::all_reduce_bf16(bf16* buf, size_t n, cudaStream_t s) {
         a.chunk = (lines + G - 1) / G;
         a.C = G = int((lines + a.chunk - 1) / a.chunk);
       }
-      k_ll<<<G, kThreads, 0, s>>>(a);
+      a.pdl = pdl;
+      one(k_ll, G, a);
     } else if (bytes <= kFusedMax) {
       // fused: ~16 KiB per block (2–16 blocks), each block's slice is its own chunk (no cross-block sync; the NIC
       // starts on a slice as soon as its writes have drained), chunks alternate rails
       const int G = int(std::min<size_t>(16, std::max<size_t>(I.nr, bytes >> 14)));
       a.chunk = ((a.n + G - 1) / G + 63) & ~size_t(63);
       a.C = int((a.n + a.chunk - 1) / a.chunk);
-      k_fused<<<a.C, kThreads, 0, s>>>(a);
+      a.pdl = pdl;
+      one(k_fused, a.C, a);
     } else {
       // large: groups of one chunk per rail. Copies run one group ahead of the waits/adds in short bursts — one big
       // copy up front saturates DRAM and starves the NIC's DMA (measured: almost no transfer until it ended).
