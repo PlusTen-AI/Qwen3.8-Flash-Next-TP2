@@ -11,6 +11,7 @@ One line per change. The newest heading is the engine's version (shown on the se
 - `server.decode_chunk` (0 = off, as before): while replies are being written, a long prompt is read in pieces of that many rows (≥ 512) with a reply round between two, so the replies no longer stall for a whole 16,384-row chunk (~3.3 s); the same output, the same checkpoints.
 - A prefix checkpoint taken when all checkpoint buffers are in use is saved over the oldest one in its memory (no stream wait, no unmap and map again); the same output.
 - Copy rounds (P168, `decode.copy`, on by default): a request decoding alone whose reply repeats text of its history (a file rewritten with an edit, code echoed back) verifies up to 16 tokens of that text's continuation in one round instead of the MTP drafts, every row drawn as plain decoding draws it — greedy replies keep their tokens; sampled ones keep their distribution (a seed gives the same text again; alone and in a batch may differ); `/metrics` counts them (vLLM's speculative counters and `q38_copy_*`).
+- Public documents added: `LICENSE` (Apache-2.0), `NOTICE`, `AGENTS.md` (the install procedure for an AI agent) and `docs/design.md` (how the engine computes the model); `tools/check_public.sh` takes the allowed author address from `git config user.email`.
 
 ## 0.1.4 — 2026-11-29
 - A request that sends no `max_tokens` writes at most `server.max_tokens` (131,072 by default; 0 = all the room left, as before); a request's own value still wins.

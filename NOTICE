@@ -1,0 +1,38 @@
+Qwen3.8-Flash-Next-TP2 (the Plus engine for Qwen3.8-Flash-Next)
+Copyright 2026 PlusTen-AI
+
+Licensed under the Apache License, Version 2.0 (LICENSE), except the file listed under "The checkpoint's terms" below.
+
+The checkpoint's terms (NVIDIA Open Model Agreement; its base model: Qwen Community License 1.0):
+  tools/vllm_render/chat_template.local.jinja — the chat_template.jinja of the checkpoint
+  nvidia/Qwen3.8-Flash-Next-FP4-Local @ b9ce18a6, unchanged after six leading lines that map reasoning-effort names (the
+  template the reference deployment served; server/check_chat.py's offline reference). Those terms apply to it.
+
+This product includes code ported from or written after:
+  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the design of copy drafts (server/copy_draft.py;
+    the design only, no code).
+  vLLM 0.32 (https://github.com/vllm-project/vllm, the build the reference deployment ran), Apache License 2.0,
+    Copyright the vLLM authors — the engine's kernels follow the rounding points of its serving of this checkpoint
+    (the GDN decode path, the QSA prepare / indexer / attention, its rotary tables, the Marlin W4A16 MoE), the MTP head
+    its vllm/models/qwen4_exp/nvidia/mtp.py, the sampling kernels its penalties and top-k / top-p order
+    (v1/worker/gpu/sample/penalties.py, v1/sample/ops/topk_topp_sampler.py); server/chat.py's message normalization,
+    effort handling, reasoning split and tool-call parsing are written after its renderers (renderers/chat_utils.py,
+    renderers/params.py), its qwen3 reasoning parser (vllm/parser/qwen3.py), its qwen3_xml tool parser and the schema
+    typing of its tool_parsers/utils.py; server/vision.py follows its media loading (vllm/multimodal/image.py) and
+    Qwen3-VL's mRoPE positions, server/vision_tower.py its vision tower's input normalization, rotary tables and
+    position-embedding interpolation. tools/vllm_render/render_vllm.json and stream_vllm.json are outputs of its
+    render and streaming paths (saved by vllm_side.py / vllm_stream.py).
+  transformers 5.19 (https://github.com/huggingface/transformers), Apache License 2.0, Copyright The HuggingFace
+    Team — server/chat.py renders the template as its apply_chat_template does (the sandboxed Jinja environment,
+    tojson); server/vision.py ports its qwen2_vl smart_resize, qwen3_vl video smart_resize and TorchvisionBackend
+    resize.
+  SGLang (https://github.com/sgl-project/sglang @ 3c560089), Apache License 2.0, and z-lab/dflash
+    (https://github.com/z-lab/dflash), MIT License — engine/tests/dflash2_ref.py, a study's reference of a DFlash2
+    drafter, is written from reading SGLang's models/dflash.py and speculative/dflash_worker_v2.py and z-lab's
+    dflash/model.py (nothing imported).
+
+Not part of this repository (each under its own license):
+  the model weights — Qwen/Qwen3.8-Flash-Next (Qwen Community License 1.0), quantized as
+    nvidia/Qwen3.8-Flash-Next-FP4-Local @ b9ce18a6 (NVIDIA Open Model Agreement), fetched by ./start.sh download; the
+    server reads the chat template and tokenizer from it;
+  the two Project Gutenberg texts checks/needle.py downloads (War and Peace, Anna Karenina; checked by sha256).
