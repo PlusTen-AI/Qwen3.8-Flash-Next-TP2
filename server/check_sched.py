@@ -1,7 +1,7 @@
 """Scheduler policy with a fake engine (no GPU, no model; plain Python): which prompt reads the next prefill chunk
-(a short prompt cuts in, long ones take turns) and the shared checkpoint pool kept by recency (a busy slot's checkpoint
+(a short prompt cuts in, long ones take turns), the shared checkpoint pool kept by recency (a busy slot's checkpoint
 makes room — the soak's finding 2: a long text asked again with another question while agent slots were busy came back
-cold). Run: python3 server/check_sched.py"""
+cold) and saved over without unmap / map at the cap, server.decode_chunk pieces. Run: python3 server/check_sched.py"""
 import os
 import sys
 import threading
@@ -25,6 +25,7 @@ class FakeEngine:
         self.steps, self.rounds, self.ck, self.pos = [], {}, {}, {}
         self.total, self.slots, self.held, self.mapped = pool, slots, {}, set()
         self.share = {}  # slot → (holder, chunks it maps from the holder)
+        self.log, self.drops, self.maps = [], [], 0  # ("P", slot, pos, rows) / ("R",) in call order; (cid, keep); maps
 
     # ---- the KV pool (rank 0's queries) ----
     def kv_need(self, n):
@@ -63,6 +64,7 @@ class FakeEngine:
         if self.total and cid >= self.slots and cid not in self.mapped:
             assert self.kv_free() >= self.CK, "the server took a checkpoint without room"
             self.mapped.add(cid)
+            self.maps += 1
 
     def _grow(self, s, n):
         if self.total:
@@ -79,8 +81,10 @@ class FakeEngine:
             self.mapped.discard(c)
             del self.ck[c]
 
-    def ckpt_drop(self, cid):
-        self.mapped.discard(cid)
+    def ckpt_drop(self, cid, keep=False):  # keep: forgotten, its chunks stay mapped for a save over them
+        self.drops.append((cid, keep))
+        if not keep:
+            self.mapped.discard(cid)
         self.ck.pop(cid, None)
 
     def patch_on(self, name):
@@ -92,6 +96,7 @@ class FakeEngine:
             self.rounds[s] = max(0, ids[0] - 1000)
         self._grow(s, pos[-1] + 1)
         self.steps.append((s, pos[0], len(ids)))
+        self.log.append(("P", s, pos[0], len(ids)))
         self.pos[s] = pos[-1] + 1
         time.sleep(0.005)  # a chunk takes time: requests arrive while a long read is going
         snaps = a[2] if len(a) > 2 else []
@@ -116,6 +121,7 @@ class FakeEngine:
         return EOS if self.rounds.get(s, 0) == 0 else 7
 
     def spec_round(self, slots):
+        self.log.append(("R",))
         out = []
         for s in slots:
             self._grow(s, self.pos[s] + 8)
@@ -315,6 +321,91 @@ for nxt_same in (True, False):
                               f"{turn2.cached} of {len(h)} (tail {tail})")
     sc.drain(time.time() + 5)
     th.join(5)
+
+# 7. server.decode_chunk: while a reply decodes, a long prompt's chunks are read in pieces (≥ MIN_PIECE rows, the
+# chunk's rest ≥ MIN_PIECE) with a decode round between two; the chunk ends (the boundary checkpoint) and the planned
+# checkpoints land where whole chunks put them; with nothing decoding, or decode_chunk 0, the chunks are whole
+IM = 5  # <|im_start|> of the fake prompts: the last message starts at the second-to-last one
+
+
+def piece_run(dchunk, talk):
+    eng = FakeEngine(pool=4000)
+    sc = S.Scheduler(eng, {EOS}, 4, 1 << 20, 2048, "4", im_start=IM, checkpoints=16, kv=eng, output_reserve=64,
+                     decode_chunk=dchunk)
+    th = serve(sc)
+    talker = None
+    if talk:
+        talker = req(text(1000 + 400, 800, 60), "talker")  # decodes 400 rounds: throughout the read
+        sc.submit(talker)
+        while talker.state != "decode":
+            time.sleep(0.001)
+    doc = text(1000, 7000, 61)
+    doc[3000] = doc[5500] = IM
+    n0 = len(eng.log)
+    reader = req(doc, "reader")
+    sc.submit(reader)
+    reader.done.wait(5)
+    log = eng.log[n0:]
+    i = reader.slot.i
+    at = [j for j, e in enumerate(log) if e[0] == "P" and e[1] == i]
+    steps = [(log[j][2], log[j][3]) for j in at]
+    gaps = [sum(1 for e in log[a + 1:b] if e[0] == "R") for a, b in zip(at, at[1:])]
+    ck = sorted(reader.slot.ck.values())
+    busy = talker is not None and talker.state != "done"
+    sc.drain(time.time() + 5)
+    th.join(5)
+    return steps, gaps, ck, reader.slot.hist == doc and reader.done.is_set(), busy
+
+
+whole, _, ck0, ok0, _ = piece_run(0, True)
+steps, gaps, ck1, ok1, busy = piece_run(512, True)
+alone, _, ck2, ok2, _ = piece_run(512, False)
+rows = [n for _, n in steps]
+contig = all(p == q + m for (p, _), (q, m) in zip(steps[1:], steps))
+check(ok0 and ok1 and ok2 and busy and [n for _, n in whole] == [2048, 2048, 2048, 856] and rows == [512] * 12 + [856]
+      and contig and min(gaps) >= 1, f"decode_chunk 512 while a reply decodes: pieces {rows} (whole: "
+      f"{[n for _, n in whole]}) · decode rounds between pieces {min(gaps)}…{max(gaps)}")
+check([n for _, n in alone] == [2048, 2048, 2048, 856] and ck0 == ck1 == ck2 and 3000 in ck1 and 7000 - S.CKPT_TAIL in ck1
+      and 6144 in ck1, f"nothing decoding: whole chunks {[n for _, n in alone]} · checkpoints the same with or without "
+      f"pieces {ck1} (last message, end − {S.CKPT_TAIL}, last chunk end, the slot's own)")
+
+# 8. every pool buffer holds a checkpoint: a new one is saved over the least recently used (a busy agent's) — the engine
+# forgets it but keeps its chunks mapped (no unmap, no map again); its old holder's reset leaves it alone; the reuse is
+# the one test 2 gets; the pool is never overdrawn and every chunk comes back at the end
+eng = FakeEngine(pool=4000)
+sc = S.Scheduler(eng, {EOS}, 4, 1 << 20, 1024, "4", checkpoints=2, kv=eng, output_reserve=64)
+th = serve(sc)
+agent = req(text(1000 + 400, 3000, 5), "agent")
+sc.submit(agent)
+while not agent.slot or agent.state != "decode":
+    time.sleep(0.001)
+held, maps, nd = sum(1 for c in agent.slot.ck if c >= 4), eng.maps, len(eng.drops)
+doc = text(1000, 3000, 6)
+q1 = req(doc, "doc+q1")
+sc.submit(q1)
+q1.done.wait(5)
+drops, maps1 = eng.drops[nd:], eng.maps
+q2 = req(doc[:2900] + text(1000, 100, 7)[1:] + [11], "doc+q2")
+sc.submit(q2)
+q2.done.wait(5)
+busy = agent.state != "done"
+sc.drain(time.time() + 5)
+th.join(5)
+check(busy and held == 2 and maps == 2 and maps1 == 2 and len(drops) == sc.ck_evicted == 2 and all(k for _, k in drops)
+      and 3000 - S.CKPT_TAIL <= q2.cached <= 2900,
+      f"at the cap: {sc.ck_evicted} saved over the busy agent's (drops {drops}, chunks mapped {maps} → {maps1} times) · "
+      f"same text + another question reused {q2.cached}")
+old = {c: o for c, o in sc.ck_owner.items()}
+cid = sc._ck_alloc(sc.slots[agent.slot.i])  # the loop has stopped: the next save over the oldest, by hand
+ok = cid is not None and cid in eng.mapped and old[cid] != agent.slot.i
+eng.reset(old[cid])  # its old holder emptied before the save: the forgotten buffer stays mapped
+ok &= cid in eng.mapped
+eng.ckpt_save(agent.slot.i, cid)
+ok &= eng.maps == maps1
+for i in range(4):
+    eng.reset(i)
+check(ok and not eng.mapped and eng.kv_free() == eng.total, f"the old holder's reset leaves a forgotten buffer mapped "
+                                                            f"for its save · after: free {eng.kv_free()} of {eng.total}")
 
 # 4. vision tower items in slices between engine calls: every block once and in order, replies keep flowing meanwhile,
 # a prompt being read takes turns with it

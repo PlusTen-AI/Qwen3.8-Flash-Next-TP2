@@ -257,10 +257,10 @@ void Engine::ck_restore(int s, const void* mem) {
   spec_slot_.clear();
 }
 
-void Engine::ckpt_drop(int id) {
+void Engine::ckpt_drop(int id, bool keep) {
   if (id < 0 || id >= int(ck_.size())) qlog::fail("ckpt", "buffer %d of %zu", id, ck_.size());
   ck_[id].len = -1, ck_[id].slot = -1;
-  ck_unmap(id);
+  if (!keep) ck_unmap(id);  // keep: the next save over it finds its chunks mapped (ck_map does nothing)
 }
 
 // ---- shared KV pool (EngineCfg::kv_pool) --------------------------------------------------------------------------
