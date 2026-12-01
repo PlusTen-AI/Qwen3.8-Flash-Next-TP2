@@ -46,9 +46,21 @@ a = ap.parse_args()
 OUT = "/work/results/tests/spec"
 os.makedirs(OUT, exist_ok=True)
 eng = ext.load("engine", ext.engine_sources(), log=f"{OUT}/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-gold = json.load(open("/work/results/raw/dump/20261111-1632/tokens.json"))
+GOLD = "/work/results/raw/dump/20261111-1632/tokens.json"
 names = a.only.split(",")
-prompts = {n: gold[n]["prompt_ids"] for n in names}
+if os.path.exists(GOLD):
+    gold = json.load(open(GOLD))
+    prompts = {n: gold[n]["prompt_ids"] for n in names}
+else:  # no golden dump (removed 2026-11-24): fixed texts through the checkpoint's tokenizer — the cases compare the
+    # engine with itself (spec rounds vs plain decoding), so any prompt does
+    from tokenizers import Tokenizer
+    tk = Tokenizer.from_file("/models/Qwen3.8-Flash-Next-FP4-Local/tokenizer.json")
+    para = ("def area(shape, *dims):\n    if shape == 'circle':\n        return 3.14159 * dims[0] ** 2\n"
+            "    if shape == 'rect':\n        return dims[0] * dims[1]\n    raise ValueError(shape)\n\n")
+    TEXT = {"short": "Write a Python function that tells whether a number is prime, then explain it briefly.",
+            "short2": "List three facts about the Moon and one about the Sun.",
+            "long": "Here is a module:\n\n" + para * 60 + "Rewrite the module with type hints, keeping everything else."}
+    prompts = {n: tk.encode(TEXT[n]).ids for n in names}
 L_max = max(len(t) for t in prompts.values())
 NS = len(names)
 eng.init("/models/Qwen3.8-Flash-Next-FP4-Local", "/work/results/tensor_table.tsv", a.rank,
