@@ -10,6 +10,7 @@ One line per change. The newest heading is the engine's version (shown on the se
 - `/metrics`: KV pool chunks (total, used, promised), MemAvailable per node, and accepted / verified drafts per draft position (vLLM's `spec_decode_num_accepted_tokens_per_pos`).
 - `server.decode_chunk` (0 = off, as before): while replies are being written, a long prompt is read in pieces of that many rows (≥ 512) with a reply round between two, so the replies no longer stall for a whole 16,384-row chunk (~3.3 s); the same output, the same checkpoints.
 - A prefix checkpoint taken when all checkpoint buffers are in use is saved over the oldest one in its memory (no stream wait, no unmap and map again); the same output.
+- Copy rounds (P168, `decode.copy`, off by default): a request decoding alone whose reply repeats text of its history (a file rewritten with an edit, code echoed back) verifies up to 16 tokens of that text's continuation in one round instead of the MTP drafts, every row drawn as plain decoding draws it — greedy replies keep their tokens; sampled ones keep their distribution but not their text (a seed would give another text alone than in a batch, hence off); `/metrics` counts them (vLLM's speculative counters and `q38_copy_*`).
 
 ## 0.1.4 — 2026-11-29
 - A request that sends no `max_tokens` writes at most `server.max_tokens` (131,072 by default; 0 = all the room left, as before); a request's own value still wins.

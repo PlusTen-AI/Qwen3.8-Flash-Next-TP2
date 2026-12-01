@@ -276,6 +276,9 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
                         f'q38_checkpoint_idle_seconds{{slot="{i}",buffer="{c}"}} {age:.1f}\n')
         if getattr(sched, "mem", None) is not None:  # KV pool chunks (total / used / promised), MemAvailable per node
             txt += sched.mem.metrics()
+        if getattr(sched, "copy", None) is not None:  # P168 copy rounds (also in vLLM's speculative counters above):
+            # lookups with a copy / none, prefill-chunk index syncs, rounds, taken whole, verify rows, emitted tokens
+            txt += "".join(f"q38_copy_{k}_total {v}\n" for k, v in dict(sched.copy.c).items())
         return PlainTextResponse(txt)
 
     def card():

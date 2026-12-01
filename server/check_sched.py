@@ -407,6 +407,87 @@ for i in range(4):
 check(ok and not eng.mapped and eng.kv_free() == eng.total, f"the old holder's reset leaves a forgotten buffer mapped "
                                                             f"for its save · after: free {eng.kv_free()} of {eng.total}")
 
+# 9. P168 copy rounds: a reply that rewrites a passage of its prompt with an edit (the fake target writes a fixed reply;
+# an MTP round keeps 0–2 drafts, a copy round its copied tokens while they are the reply's). Copy on and off give the
+# same reply, to its end token and cut by max_tokens; copy rounds verify ≤ copy_rows rows, never a token past the
+# reply's end or past max_tokens; the slot's history is the prompt and the reply.
+import copy_draft  # noqa: E402
+
+
+class ScriptEngine(FakeEngine):
+    def __init__(self, reply, limit):
+        super().__init__()
+        self.reply, self.limit, self.n, self.k, self.copies = reply, limit, {}, 0, []
+
+    def spec_first(self, s, *a):
+        self.n[s] = 1
+        return self.reply[0]
+
+    def spec_round(self, slots):
+        out = []
+        for s in slots:
+            self.k += 1
+            m = 1 + self.k % 3
+            out.append(self.reply[self.n[s]:self.n[s] + m])
+            self.n[s] += m
+        return out
+
+    def spec_copy(self, s, c):
+        n = self.n[s]
+        assert len(c) + 1 <= 16 and EOS not in c and n + len(c) + 1 <= self.limit, (n, c)
+        na = 0
+        while na < len(c) and c[na] == self.reply[n + na]:
+            na += 1
+        self.copies.append(len(c) + 1)
+        self.n[s] += na + 1
+        return c[:na] + [self.reply[n + na]]
+
+
+passage = text(1000, 200, 60)[1:]
+prompt = text(1000, 300, 61) + passage + [EOS] + text(1000, 100, 62)[1:]
+edit = passage[:80] + [4001, 4002, 4003] + passage[83:]
+reply = [3001, 3002, 3003, 3004, 3005] + edit + [EOS] + text(1000, 40, 63)[1:]  # tokens after EOS: never emitted
+res = {}
+for on in (False, True):
+    for limit in (len(reply), 150):
+        eng = ScriptEngine(reply, limit)
+        sc = S.Scheduler(eng, {EOS}, 4, 1 << 20, 1024, "4", copy=on)
+        th = serve(sc)
+        got = []
+        r = req(prompt, "rewrite")
+        r.max_tokens, r.temp = limit, 0.0
+        r.push = lambda t, f, r=r, got=got: (got.extend(t), f and r.done.set())
+        sc.submit(r)
+        r.done.wait(5)
+        sc.drain(time.time() + 5)
+        th.join(5)
+        n_hist = len(prompt) + r.n_out - 1
+        res[on, limit] = (got, r.slot.hist[:n_hist] == prompt + (got + [EOS])[:r.n_out - 1], eng.copies, r.cpn)
+want_full, want_cut = reply[:reply.index(EOS)], reply[:150]
+same = (res[False, len(reply)][0] == res[True, len(reply)][0] == want_full and
+        res[False, 150][0] == res[True, 150][0] == want_cut)
+cps = res[True, len(reply)][2] + res[True, 150][2]
+n = res[True, len(reply)][3]
+check(same and all(x[1] for x in res.values()) and cps and max(cps) <= 16 and not res[False, len(reply)][2],
+      f"copy rounds: same reply as without ({len(want_full)} tokens, and cut at max_tokens 150) · {n[0]} copy rounds, "
+      f"{n[1]} whole, {n[3]} tokens of {n[2]} rows (≤ 16 a round) · histories = prompt + reply")
+
+# the copy index after a replaced history (a checkpoint loaded, a reset, another slot's prefix): the same as one built
+# over the new history from scratch
+import random  # noqa: E402
+g, ok = random.Random(5), True
+for case in range(6):
+    old = [g.randrange(50) for _ in range(3000)]
+    cut = g.choice([0, 2, 900, 2000, 2998, 3000])
+    new = old[:cut] + [g.randrange(50) for _ in range(g.randrange(0, 1500))]
+    x = copy_draft.Index()
+    x.sync(old, 1 << 20)
+    x.sync(list(new), 1 << 20)
+    y = copy_draft.Index()
+    y.sync(new, 1 << 20)
+    ok &= x.n == y.n == len(new) and x.tab == y.tab and x.prev == y.prev
+check(ok, "copy index: a replaced history (taken back to the shared prefix, or started over) = built from scratch")
+
 # 4. vision tower items in slices between engine calls: every block once and in order, replies keep flowing meanwhile,
 # a prompt being read takes turns with it
 sys.path.insert(0, HERE)

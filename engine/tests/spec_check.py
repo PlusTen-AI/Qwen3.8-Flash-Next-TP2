@@ -10,6 +10,9 @@
    up and down, so batches mix depths and drop pending drafts): greedy tokens equal plain greedy (B = 1 and together);
    sampling: same seed + same schedule → same tokens alone, batched and repeated (the draft chain runs to the batch's
    largest depth, so alone and batched keep different numbers of extra drafts — the q rows must still line up).
+5. Copy rounds (--cases copy; Engine::spec_copy, P168), greedy, B = 1: rounds cycle through a copy of plain greedy's
+   next 15 tokens (all kept), a 7-token copy with its 4th token wrong (3 kept, then the target's own) and an MTP round:
+   tokens equal to plain greedy.
 One line per case (rank 0).
   tools/tp2.sh spec python3 engine/tests/spec_check.py [--depth 4 --decode 128]"""
 import argparse
@@ -225,5 +228,33 @@ if "dsched" in a.cases:
     say(qlog.ok if not bad else qlog.warn, f"spec depth schedule sampling T={a.temp}",
         f"{'same seed·schedule → same tokens (solo = batched = repeated)' if not bad else 'differ: ' + ' · '.join(bad)}"
         f" · accepted per round {acc1 / r1 / NS:.2f}+1")
+# 5. copy rounds: greedy tokens = plain greedy (right copies kept whole, a wrong one cut where it goes wrong)
+if "copy" in a.cases:
+    bad, made = [], [0, 0]
+    for name in names:
+        toks = prompts[name]
+        L = len(toks)
+        _, c0, _ = prefill(toks, 0, True, last_mtp=False)
+        o = [eng.spec_begin(0, L, k, 0.0, seeds[name], 0, 0, toks[c0 + 1:L])]
+        r = 0
+        while len(o) <= a.decode:
+            w = min(15 if r % 3 == 0 else 7, n - len(o) - 1)  # copies stay inside the plain reference
+            if r % 3 < 2 and w >= 4:
+                c = list(ref[name][len(o):len(o) + w])
+                if r % 3 == 1:
+                    c[3] = (c[3] + 1) % 248320
+                got = eng.spec_copy(0, c)
+                made[0] += 1
+                made[1] += len(got)
+                o += got
+            else:
+                o += eng.spec_round([0])[0]
+            r += 1
+        eq = next((i for i in range(n) if o[i] != ref[name][i]), n)
+        if eq < n:
+            bad.append(f"{name}@{eq}")
+    say(qlog.ok if not bad else qlog.warn, f"spec copy greedy k={k}",
+        f"{'tokens = plain greedy' if not bad else 'differ: ' + ' · '.join(bad)} · {made[0]} copy rounds, "
+        f"{made[1]} tokens")
 sys.stdout.flush()
 os._exit(0)

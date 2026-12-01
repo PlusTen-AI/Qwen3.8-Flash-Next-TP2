@@ -128,6 +128,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     CUDA_CHECK(cudaMemcpy(out.data_ptr(), lg, out.numel() * 4, cudaMemcpyDeviceToDevice));
     return out;
   }, nogil());
+  // P168 copy round (Engine::spec_copy): the slot's next round verifies these tokens instead of its drafts
+  m.def("spec_copy", [](int s, const std::vector<int>& copy) { return E->spec_copy(SQ.at(s), copy); }, py::arg("slot"),
+        py::arg("copy"), nogil());
   m.def("spec_drafts", [](int s) { return SQ.at(s).drafts; });
   // depth of the slot's next round (verifies min(depth, pending drafts), leaves `depth` new drafts; SpecSeq in model.h)
   m.def("spec_depth", [](int s, int depth) { SQ.at(s).depth = depth; }, py::arg("slot"), py::arg("depth"));
