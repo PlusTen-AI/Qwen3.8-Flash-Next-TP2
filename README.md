@@ -50,8 +50,8 @@ Rank 0 serves the API; rank 1 follows its steps.
 
 - **Lossless.** The checkpoint's own precision everywhere, no extra quantization. MTP speculative decoding uses exact
   acceptance: the output distribution is unchanged.
-- **Deterministic and batch-invariant.** The same seed gives the same text, alone or in a batch, read cold or
-  continued from the cache.
+- **Deterministic and batch-invariant.** Greedy gives the same text alone or in a batch; a seed gives the same text
+  when sent again (in a batch, the same distribution); read cold or continued from the cache alike.
 - **Long context.** 640K tokens a request by default (YaRN ×4; up to 1,048,576 by setting). The caches of all
   requests come from one memory pool (about 2.1M tokens on the pair) and requests are admitted by it, so a full machine
   never stops the server. A long prompt being read shares the prefill: a short prompt cuts in and gets its first token
@@ -152,7 +152,7 @@ reused):
   prefix checkpoint gives the same bits as reading it whole.
 - **Streamed tool calls against vLLM's own streaming path**, step by step ([server/check_stream.py](server/check_stream.py)),
   and the API against vLLM's behaviour ([checks/api_parity.py](checks/api_parity.py)).
-- **The running server** ([checks/](checks/)): API paths, the same text for a seed alone and four at once, reuse across
+- **The running server** ([checks/](checks/)): API paths, the same text for a seed sent twice and for greedy alone and four at once, reuse across
   turns, facts found in long prompts, thinking controls, special tokens and stop strings, images.
 
 ## Requirements
@@ -288,7 +288,7 @@ All settings and their defaults are in [`serve.toml`](serve.toml) (with comments
 | `server.draft_depth` | `4` | MTP drafts a round |
 | `server.drain_seconds` | `30` | Time running requests get on stop |
 | `server.plain_specials` | `true` | Special-token text a client wrote stays text (see API) |
-| `decode.copy` | `false` | Copy rounds (P168): a request decoding alone whose reply repeats text of its history verifies that text's continuation instead of the MTP drafts — greedy: the same tokens; sampled: the same distribution but not the same text, and a seed then gives another text alone than in a batch (so off) |
+| `decode.copy` | `true` | Copy rounds (P168): a request decoding alone whose reply repeats text of its history verifies that text's continuation instead of the MTP drafts — greedy: the same tokens; sampled: the same distribution |
 | `decode.copy_rows` / `copy_match` | `16` / `8` | Verify rows of a copy round at most (2 … 16, the GDN verify records); tokens the reply must repeat before a copy is tried |
 | `model.yarn_factor` | `4.0` | YaRN factor of the attention layers' RoPE (≤ 1 = off, the checkpoint's own 262,144 positions); `server.context` ≤ 262,144 × factor |
 | `model.yarn_ramp` | `262144` | Length the YaRN correction range is computed from (262,144 as HF transformers; vLLM's M-RoPE uses the window — in our needle runs that missed 2 of 30 at 512K) |

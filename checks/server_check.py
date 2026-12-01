@@ -3,8 +3,9 @@ the server.  python3 checks/server_check.py [base URL] [--only smoke,exact,reuse
 
   smoke   /v1/models · chat (non-stream, greedy) · chat stream with thinking (reasoning / content split, usage chunk)
           · next turn reuses the cached prompt · four at once · a closed stream stops the request · same seed twice
-  exact   four prompts with seeds: alone, all four at once, alone again → the same text every time (the engine is
-          deterministic for a seed and batch-invariant)
+  exact   four prompts: sampled with a seed alone and alone again → the same text; greedy alone, all four at once,
+          alone again → the same text (batch-invariant). Sampled at once is not compared: a request decoding alone may
+          take copy rounds (P168) — the same distribution, other random draws
   reuse   a five-turn conversation over a ~6K-token document: from the second turn on, ≥ 90% of each prompt is reused
   needle  a short fact hidden at 10% / 50% / 90% of a long filler text, for each --needle length (capped by the
           server's context): the answer must contain it
@@ -131,18 +132,25 @@ def exact():
     prompts = ["Describe a lighthouse at night in four sentences.", "List five uses of copper and explain one.",
                "Write a short dialogue between a cat and a clock.", "Explain why ice floats, step by step."]
 
-    def run(i, out):
-        out[i] = chat([{"role": "user", "content": prompts[i]}], max_tokens=160, seed=100 + i)["choices"][0]["message"]["content"]
+    def run(i, out, **kw):
+        out[i] = chat([{"role": "user", "content": prompts[i]}], max_tokens=160, **kw)["choices"][0]["message"]["content"]
+    s1, s2 = [None] * 4, [None] * 4
+    for i in range(4):
+        run(i, s1, seed=100 + i)
+        run(i, s2, seed=100 + i)
+    same = [s1[i] == s2[i] for i in range(4)]
+    say(all(same), "exact", f"4 prompts sampled with a seed × (alone, alone again): {sum(same)}/4 identical"
+                            + ("" if all(same) else f" · differs: {[i for i in range(4) if not same[i]]}"))
     alone, together, again = [None] * 4, [None] * 4, [None] * 4
     for i in range(4):
-        run(i, alone)
-    th = [threading.Thread(target=run, args=(i, together)) for i in range(4)]
+        run(i, alone, temperature=0)
+    th = [threading.Thread(target=run, args=(i, together), kwargs={"temperature": 0}) for i in range(4)]
     [t.start() for t in th]
     [t.join() for t in th]
     for i in range(4):
-        run(i, again)
+        run(i, again, temperature=0)
     same = [alone[i] == together[i] == again[i] for i in range(4)]
-    say(all(same), "exact", f"4 prompts × (alone, at once, alone again): {sum(same)}/4 identical"
+    say(all(same), "exact", f"4 prompts greedy × (alone, at once, alone again): {sum(same)}/4 identical"
                             + ("" if all(same) else f" · differs: {[i for i in range(4) if not same[i]]}"))
 
 

@@ -90,9 +90,9 @@ api_key = ""
 # text), the tokens that followed that text there are verified in place of the MTP drafts — every verify row drawn as
 # plain decoding draws it, a copied token kept while the draw equals it; a wrong copy only costs rows. Rounds shared by
 # several requests and thinking under a budget or the loop guard keep MTP rounds. Greedy requests get the same tokens
-# as without; sampled ones the same distribution but not the same text, and a seeded sampled request would then give
-# another text alone than in a batch (the server's "same seed, alone or batched" promise) — so off by default.
-copy = false
+# as without; sampled ones the same distribution (a seed gives the same text again, but alone may differ from in a
+# batch: other random draws).
+copy = true
 copy_rows = 16          # verify rows of a copy round at most: 2 … 16 (the GDN layers record 16 rows of a sequence)
 copy_match = 8          # tokens the reply's tail must repeat before a copy is offered (each copy not taken whole doubles it, up to 8×)
 
