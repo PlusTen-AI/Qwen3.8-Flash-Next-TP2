@@ -15,7 +15,8 @@ void init(const std::string& model_dir, const std::string& table, int rank, cons
           int ctx, int max_rows, bool mtp, int port, double yarn_factor, int yarn_ramp, int checkpoints, bool kv_pool) {
   q38::EngineCfg c;
   c.model_dir = model_dir, c.table = table, c.rank = rank, c.head_ip = head_ip, c.port = port, c.slots = slots, c.ctx = ctx,
-  c.max_rows = max_rows, c.logit_rows = std::min(max_rows, 64), c.mtp = mtp;
+  // logit rows: a round's verify step, slots × (draft_depth + 1) (server/settings.py LOGIT_ROWS checks it at start)
+  c.max_rows = max_rows, c.logit_rows = std::min(max_rows, 128), c.mtp = mtp;
   c.yarn_factor = yarn_factor, c.yarn_ramp = yarn_ramp, c.checkpoints = checkpoints, c.kv_pool = kv_pool;
   E = std::make_unique<q38::Engine>(c);
 }

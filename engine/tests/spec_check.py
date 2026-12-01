@@ -13,6 +13,10 @@
 5. Copy rounds (--cases copy; Engine::spec_copy, P168), greedy, B = 1: rounds cycle through a copy of plain greedy's
    next 15 tokens (all kept), a 7-token copy with its 4th token wrong (3 kept, then the target's own) and an MTP round:
    tokens equal to plain greedy.
+6. Wide verify (--cases wide): --wide sequences (16) × (depth + 1) rows in one verify step (80 at depth 4: above the
+   64-row decode kernels, the step runs the prefill kernels of linear, MoE, QSA and PLE) — every sequence's logits rows
+   bitwise equal to that sequence verified alone (5 rows, decode kernels); then, after commit of 1 … depth + 1 rows each
+   (the GDN / PLE / QSA state the wide step left), a second verify of all together == alone again.
 One line per case (rank 0).
   tools/tp2.sh spec python3 engine/tests/spec_check.py [--depth 4 --decode 128]"""
 import argparse
@@ -41,6 +45,7 @@ ap.add_argument("--temp", type=float, default=0.7)
 ap.add_argument("--top-k", type=int, default=0, help="sampling cases: top_k (0 = off; the server default is 20)")
 ap.add_argument("--top-p", type=float, default=1.0, help="sampling cases: top_p (1 = off; the server default is 0.95)")
 ap.add_argument("--cases", default="py,engine,sample")
+ap.add_argument("--wide", type=int, default=16, help="wide case: sequences in the one verify step")
 ap.add_argument("--patch-after", default="", help="switch this patch on after the plain references (eager vs patch, bitwise)")
 a = ap.parse_args()
 OUT = "/work/results/tests/spec"
@@ -64,7 +69,7 @@ else:  # no golden dump (removed 2026-11-24): fixed texts through the checkpoint
 L_max = max(len(t) for t in prompts.values())
 NS = len(names)
 eng.init("/models/Qwen3.8-Flash-Next-FP4-Local", "/work/results/tensor_table.tsv", a.rank,
-         os.environ["Q38_HEAD_IP"], NS, (L_max + a.decode + 2 * a.depth + 16 + 127) // 64 * 64, a.chunk,
+         os.environ["Q38_HEAD_IP"], max(NS, a.wide if "wide" in a.cases else 0), (L_max + a.decode + 2 * a.depth + 16 + 127) // 64 * 64, a.chunk,
          mtp=True)
 log = open(f"{OUT}/spec{a.rank}.log", "w")
 sync = torch.cuda.synchronize
@@ -268,5 +273,44 @@ if "copy" in a.cases:
     say(qlog.ok if not bad else qlog.warn, f"spec copy greedy k={k}",
         f"{'tokens = plain greedy' if not bad else 'differ: ' + ' · '.join(bad)} · {made[0]} copy rounds, "
         f"{made[1]} tokens")
+# 6. wide verify: one step of W sequences × (k + 1) rows == each sequence alone, bitwise (two rounds)
+if "wide" in a.cases:
+    W = a.wide
+    seqs = [prompts[names[s % NS]][:len(prompts[names[s % NS]]) - s // NS] for s in range(W)]  # W different prompts
+    keep = [1 + s % (k + 1) for s in range(W)]  # rows the first commit keeps: 1 … k + 1
+
+    def vrows(s, t0, p, rnd):
+        """verify rows of sequence s at position p: t0, then k fixed tokens of its prompt (any tokens do)"""
+        t = seqs[s]
+        return [t0] + [t[(97 * rnd + 31 * s + 13 * i) % len(t)] for i in range(1, k + 1)], list(range(p, p + k + 1))
+
+    alone, plan = [], []
+    for s in range(W):  # alone: rows of one sequence (decode kernels), commit, rows again; commit(0) drops the second
+        lg, _, _ = prefill(seqs[s], s, False)
+        L = len(seqs[s])
+        i1, p1 = vrows(s, int(lg.argmax()), L, 0)
+        v1 = eng.verify(i1, p1, [s], [0, k + 1]).clone()
+        eng.commit([keep[s]])
+        i2, p2 = vrows(s, int(v1[keep[s] - 1].argmax()), L + keep[s], 1)
+        v2 = eng.verify(i2, p2, [s], [0, k + 1]).clone()
+        eng.commit([0])
+        alone.append((v1, v2))
+        plan.append((i1, p1, i2, p2))
+    for s in range(W):
+        prefill(seqs[s], s, False)
+    st = [s * (k + 1) for s in range(W + 1)]
+
+    def cat(j):
+        return [x for s in range(W) for x in plan[s][j]]
+
+    w1 = eng.verify(cat(0), cat(1), list(range(W)), st).clone()
+    eng.commit(keep)
+    w2 = eng.verify(cat(2), cat(3), list(range(W)), st).clone()
+    eng.commit([0] * W)
+    bad = [f"seq {s} round {r + 1}" for s in range(W) for r, w in enumerate((w1, w2))
+           if not torch.equal(w[st[s]:st[s + 1]], alone[s][r])]
+    say(qlog.ok if not bad else qlog.warn, f"spec wide B={W} k={k}",
+        f"{W * (k + 1)} rows in one verify step == each sequence alone ({k + 1} rows), logits bitwise, two rounds "
+        f"(commit 1 … {k + 1} between)" if not bad else "differ: " + " · ".join(bad))
 sys.stdout.flush()
 os._exit(0)
