@@ -668,6 +668,85 @@ std::vector<std::vector<int>> Engine::spec_round(std::vector<SpecSeq*>& q) {
   return out;
 }
 
+// P168 copy round (model.h). The same steps as spec_round for one sequence — the verify rows [last, c_1 … c_k] with the
+// same penalties, commit, the head over the kept rows and the drafts — but the accept is plain decoding's draw of every
+// row (each row's own key, as spec_first draws a position) compared with the copied token: the drawn token at the first
+// mismatch (or after all k) is the target's own, so the emitted tokens are a draw from the target row by row. The keys
+// (seed ^ kSeedFirst, position) are apart from the drafts' and the accept test's; a row's uniform comes back in a later
+// round only for a position after the first mismatch, whose draw decided nothing.
+std::vector<int> Engine::spec_copy(SpecSeq& q, const std::vector<int>& copy) {
+  const int k = int(copy.size()), M = k + 1;
+  if (!mtp_) qlog::fail("spec", "spec_copy: MTP head not loaded (EngineCfg.mtp)");
+  if (k < 1 || M > kGdnRecRows || M > c_.logit_rows || q.depth < 1 || q.depth + 1 > kGdnRecRows)
+    qlog::fail("spec", "spec_copy: slot %d · %d copied tokens (1 … %d) · depth %d", q.slot, k, kGdnRecRows - 1, q.depth);
+  kv_ensure(q.slot, q.pos + k + q.depth + 2);  // the verify rows, then the drafts' head positions (KvFull before any change)
+  if (q.pos + k + q.depth - 1 >= c_.ctx)
+    qlog::fail("spec", "spec_copy: slot %d position %d + %d + %d − 1 ≥ window %d", q.slot, q.pos, k, q.depth, c_.ctx);
+  std::vector<int> ids(M), pos(M), slot{q.slot}, seq{0, M};
+  ids[0] = q.last;
+  for (int i = 0; i < M; i++) pos[i] = q.pos + i;
+  for (int i = 0; i < k; i++) ids[i + 1] = copy[i];
+  std::vector<SpecSeq*> one{&q};
+  const bool sp = sparse_seqs(one);  // P019: the verify leaves candidate records
+  // row layout for the penalties of the verify rows (row i: the copied tokens before it as extras), as spec_round
+  const int pst[2] = {0, M}, qst[2] = {0, k};
+  CUDA_CHECK(cudaMemcpyAsync(d_pst_, pst, sizeof pst, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d_qst_, qst, sizeof qst, cudaMemcpyHostToDevice, s_));
+  CUDA_CHECK(cudaMemcpyAsync(d_drafts_, copy.data(), k * 4, cudaMemcpyHostToDevice, s_));
+  const bool pen = pen_upload(one);
+  if (pen) {  // `last` counts from now on
+    CUDA_CHECK(cudaMemcpyAsync(d_last_, &q.last, 4, cudaMemcpyHostToDevice, s_));
+    penalty_add(d_pen_, 1, nullptr, nullptr, nullptr, d_last_, kVocab, s_);
+    pen_B_ = 1;
+  }
+  sparse_ = sp;
+  verify(ids, pos, slot, seq);
+  sparse_ = false;
+  pen_B_ = 0;
+  // row i draws the token at position q.pos + 1 + i
+  std::vector<SpecSeq*> rows(M, &q);
+  std::vector<uint64_t> ctr(M);
+  for (int i = 0; i < M; i++) ctr[i] = uint64_t(q.pos + 1 + i);
+  sample_keys(rows, kSeedFirst, ctr, d_temp_, d_topk_, d_topp_, d_seed_, d_ctr_, s_, d_minp_);
+  std::vector<int> drawn(M);
+  auto read = [&] {
+    CUDA_CHECK(cudaMemcpyAsync(drawn.data(), d_next_, M * 4, cudaMemcpyDeviceToHost, s_));
+    CUDA_CHECK(cudaStreamSynchronize(s_));
+  };
+  bool dense = !sp;
+  if (sp) {
+    sample_rows_sparse(cand_recv_, M, M, kVocab, d_temp_, d_topk_, d_topp_, d_minp_, d_seed_, d_ctr_, d_next_, nullptr,
+                       s_);
+    read();
+    if (std::find(drawn.begin(), drawn.end(), kSparseDense) != drawn.end()) {  // a NaN / inf row: the full rows, same keys
+      gather_full(M);
+      dense = true;
+    }
+  }
+  if (dense) {
+    sample_rows(lg_, M, kVocab, d_temp_, d_topk_, d_topp_, d_minp_, d_seed_, d_ctr_, d_next_, nullptr, s_);
+    read();
+  }
+  int na = 0;
+  while (na < k && drawn[na] == copy[na]) na++;
+  if (pen) {  // the kept copies (the drawn token after them is the next round's `last`)
+    CUDA_CHECK(cudaMemcpyAsync(d_nacc_, &na, 4, cudaMemcpyHostToDevice, s_));
+    penalty_add(d_pen_, 1, d_drafts_, d_qst_, d_nacc_, nullptr, kVocab, s_);
+  }
+  commit({na + 1});
+  // emitted tokens; the head over the kept rows (verify rows 0 … na, token = the one after each), then the drafts
+  std::vector<int> out(copy.begin(), copy.begin() + na), hpos(na + 1), hsrc(na + 1);
+  out.push_back(drawn[na]);
+  for (int j = 0; j <= na; j++) hpos[j] = q.pos + j, hsrc[j] = j;
+  q.pos += na + 1, q.last = drawn[na];
+  const std::vector<int> fss{0, na + 1};
+  drafts(one, fss, [&](int) {
+    CUDA_CHECK(cudaMemcpyAsync(d_ids_, out.data(), out.size() * 4, cudaMemcpyHostToDevice, s_));
+    return mtp_core(hpos, slot, fss, hsrc, true, false);
+  });
+  return out;
+}
+
 // ---- penalties ------------------------------------------------------------------------------------------------------
 bool Engine::pen_upload(const std::vector<SpecSeq*>& q) {
   bool any = false;

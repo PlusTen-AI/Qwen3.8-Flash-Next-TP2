@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.5 — 2026-12-01
+- Copy rounds (P168, `decode.copy`, off by default): a request decoding alone whose reply repeats text of its history (a file rewritten with an edit, code echoed back) verifies up to 16 tokens of that text's continuation in one round instead of the MTP drafts, every row drawn as plain decoding draws it — greedy replies keep their tokens; sampled ones keep their distribution but not their text (a seed would give another text alone than in a batch, hence off); `/metrics` counts them (vLLM's speculative counters and `q38_copy_*`).
+
 ## 0.1.4 — 2026-11-29
 - A request that sends no `max_tokens` writes at most `server.max_tokens` (131,072 by default; 0 = all the room left, as before); a request's own value still wins.
 

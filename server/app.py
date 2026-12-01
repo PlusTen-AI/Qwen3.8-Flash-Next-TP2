@@ -252,6 +252,9 @@ def build(chat, sched, served, ctx, depth, think_cfg=None, plain_specials=True, 
             for c, m, age in ck:
                 txt += (f'q38_checkpoint_tokens{{slot="{i}",buffer="{c}"}} {m}\n'
                         f'q38_checkpoint_idle_seconds{{slot="{i}",buffer="{c}"}} {age:.1f}\n')
+        if getattr(sched, "copy", None) is not None:  # P168 copy rounds (also in vLLM's speculative counters above):
+            # lookups with a copy / none, prefill-chunk index syncs, rounds, taken whole, verify rows, emitted tokens
+            txt += "".join(f"q38_copy_{k}_total {v}\n" for k, v in dict(sched.copy.c).items())
         return PlainTextResponse(txt)
 
     def card():

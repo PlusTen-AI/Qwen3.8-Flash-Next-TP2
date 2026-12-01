@@ -118,6 +118,13 @@ class Engine {
   const float* mtp_step_held(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                              const std::vector<int>& seq_start, const std::vector<int>& src);
   std::vector<std::vector<int>> spec_round(std::vector<SpecSeq*>& seqs);
+  // P168 copy round of one sequence (server decode.copy): its round verifies the caller's tokens c_1 … c_k
+  // (1 ≤ k < kGdnRecRows: text its history holds) instead of its drafts. Every verify row is drawn as plain decoding
+  // draws that position (penalties with the row's copied tokens before it; sample_rows, key (seed ^ kSeedFirst, the
+  // drawn token's position) as spec_first's draw) and c_i is kept while row i − 1's draw equals it — greedy: the argmax
+  // rows, the tokens spec_round gives; sampled: exactly the target's distribution. Then as spec_round: commit, the head
+  // over the kept rows, q.depth new drafts (the pending ones dropped unverified). Returns the emitted tokens (1 … k + 1).
+  std::vector<int> spec_copy(SpecSeq& q, const std::vector<int>& copy);
   const float* mtp_step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
                         const std::vector<int>& seq_start, const std::vector<int>& src, bool from_target,
                         bool all_logits = false);

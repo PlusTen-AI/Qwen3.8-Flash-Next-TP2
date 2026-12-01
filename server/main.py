@@ -41,7 +41,10 @@ try:
     S = settings.load(ROOT, a.set)
 except settings.SettingsError as e:
     qlog.fail("serve", str(e))
-sv, cl, md = S["server"], S["cluster"], S["model"]
+sv, cl, md, dc = S["server"], S["cluster"], S["model"], S["decode"]
+if dc["copy"] and not (2 <= dc["copy_rows"] <= 16 and dc["copy_match"] >= 4):
+    qlog.fail("serve", f"decode.copy_rows must be 2 … 16 (the GDN layers' verify records) and decode.copy_match ≥ 4, "
+                       f"got {dc['copy_rows']} / {dc['copy_match']}")
 if not sv["kv_pool"]:  # every slot's caches up front: refuse what cannot fit instead of allocating until it fails
     import glob
     with open("/proc/meminfo") as f:
@@ -238,12 +241,14 @@ if sv["kv_pool"]:  # both ranks (rank 1 replays the call): the same number of ch
 sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], sv["draft_depth"], think_end=chat.think_end,
                   loop_guard=S["thinking"]["loop_guard"], im_start=chat.im_start, checkpoints=sv["checkpoints"],
                   kv=eng if sv["kv_pool"] else None, output_reserve=sv["output_reserve"],
-                  tower_jobs=mf.jobs if mf else None)
+                  tower_jobs=mf.jobs if mf else None, copy=dc["copy"] and eng.patch_on("copy_draft"),
+                  copy_rows=dc["copy_rows"], copy_match=dc["copy_match"])
 front.app = build(chat, sched, sv["served_name"], sv["context"], sched.depth, S["thinking"], sv["plain_specials"], mf,
                   default_max=sv["max_tokens"])
 d = chat.defaults
 qlog.ok("serve", f"http://{sv['host']}:{sv['port']}/v1 · {sv['served_name']} · {sv['slots']} slots × "
-                 f"{sv['context'] // 1024}K · chunk {sv['chunk']} · MTP depth {sv['draft_depth']} · default sampling "
+                 f"{sv['context'] // 1024}K · chunk {sv['chunk']} · MTP depth {sv['draft_depth']}"
+                 f"{' · copy ≤ ' + str(dc['copy_rows']) + ' rows' if sched.copy else ''} · default sampling "
                  f"T {d['temperature']} · top_k {d['top_k']} · top_p {d['top_p']}")
 front.state = "ready"
 

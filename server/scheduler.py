@@ -35,13 +35,25 @@ token after at most the chunk running now; prompts needing more chunks take turn
 longest ago first). A long read waits only for the others' tokens. One screen line per finished request.
 Draft depth: server.draft_depth drafts every round (a round ends earlier only at a thinking budget or a forced tool
 call). Depth by load or by each request's acceptance gained nothing measurable (results/runs/20261112-2000-depth,
-20261113-0930-decode-p021-p023) and was removed."""
+20261113-0930-decode-p021-p023) and was removed.
+Copy rounds (decode.copy with P168 copy_draft; copy_draft.py): a round with one decoding request whose reply repeats text
+its history holds verifies the tokens that followed that text there instead of the MTP drafts (engine spec_copy: up to
+decode.copy_rows rows, every row drawn as plain decoding draws that position, a copied token kept while the draw equals
+it; then the head over the kept rows and new drafts, as an MTP round). The copy is cut at max_tokens, the context, the
+request's KV reservation, and before an end token, the one-call stop token, </think> while a forced tool call waits
+for it and a media placeholder — so the reply never runs past a point where the server ends or changes it, and the
+slot's history holds nothing past the reply's end. Not while thinking runs under a budget or the loop guard: both
+close the thinking at a round's end, so rounds of another length would close it at another token. Greedy requests then
+get the same tokens with copy rounds as without (row by row the target's argmax); sampled ones the same distribution,
+but not the same text as without them (an MTP round's sampled tokens depend on its drafts), and a seeded sampled
+request then gives another text alone (copy rounds) than in a batch — hence off by default."""
 import collections
 import os
 import queue
 import time
 
 import qlog
+from copy_draft import MIN_COPY, Copier
 
 
 LOOP_SPAN, LOOP_PERIOD = 256, 8  # loop guard: the last 256 thinking tokens repeat a pattern of ≤ 8 tokens
@@ -103,6 +115,8 @@ class Req:
         self.reuse, self.ck_plan, self.ck_prog = "reset", [], None  # how the prompt was reused; pool checkpoints
         self.kv_tok = 0  # KV pool: tokens this request's slot may map (its reservation)
         self.error = None  # why the server refused it (sent to the client)
+        self.cp = None  # P168: copy state (copy_draft.State)
+        self.cpn = [0, 0, 0, 0]  # P168 copy rounds of this request: rounds, taken whole, rows verified, tokens emitted
 
     @property
     def penalised(self):
@@ -138,8 +152,9 @@ class Scheduler:
     """run() is the engine loop; call it on the thread that initialised the engine."""
 
     def __init__(self, eng, eos, slots, ctx, chunk, depth, think_end=None, loop_guard=True, im_start=None,
-                 checkpoints=0, kv=None, output_reserve=32768, tower_jobs=None):
+                 checkpoints=0, kv=None, output_reserve=32768, tower_jobs=None, copy=False, copy_rows=16, copy_match=8):
         self.eng, self.eos, self.ctx, self.chunk = eng, eos, ctx, chunk
+        self.copy = Copier(copy_rows, copy_match) if copy else None  # P168 copy rounds (rank 0's matcher)
         self.im_start = im_start  # <|im_start|>: the last message of a prompt starts at its second-to-last one
         self.ck_free = list(range(slots, slots + checkpoints))  # pool buffers (engine ids after the slots' own)
         self.ck_owner, self.ck_time = {}, {}  # pool buffer → slot, last use
@@ -666,6 +681,12 @@ class Scheduler:
             x = self.rstats[self._prev[0]]
             x[3] += 1e3 * (t0 - self._prev[1])
             x[4] += 1
+        if self.copy is not None:
+            if len(rs) == 1 and self._copy_round(rs[0]):
+                self._prev = None
+                return
+            for r in rs:  # an MTP round: no copy goes on past it
+                self.copy.stop(r)
         for r, kr in zip(rs, ks):
             if r.pend != kr:
                 self.eng.spec_depth(r.slot.i, kr)
@@ -693,6 +714,68 @@ class Scheduler:
             r.accepted += len(toks) - 1
             if r.state in ("decode", "inject"):
                 self._emit(r, toks)
+
+    # ---- copy rounds (P168) ----------------------------------------------------------------------------------------
+    def _copy_sync(self, s):
+        t = time.perf_counter()
+        self.copy.sync(s)
+        self.copy.t["chunk"] += time.perf_counter() - t
+        self.copy.c["chunk"] += 1
+
+    def _copy_len(self, r, prop):
+        """copied tokens a round may verify (≤ len(prop) − 1, so prop[k] is the source's token after them): its tokens
+        within max_tokens; its rows and the drafts after it inside the context and the request's KV reservation; cut
+        before an end token, the one-call stop token, </think> while a forced tool call waits for it (each then only
+        ever the round's last token, drawn by the target, as in an MTP round) and a media placeholder (no text token)"""
+        h = len(r.slot.hist)  # the position of r.last
+        k = min(len(prop) - 1, r.max_tokens - r.n_out - 1, self.ctx - h - self.depth)
+        if self.kv is not None:  # the round maps up to h + k + depth + 2 (Engine::spec_copy), within the reservation
+            k = min(k, r.kv_tok - h - self.depth - 2)
+        end = self.think_end if r.force and r.thinking else None
+        for i, d in enumerate(prop[:max(k, 0)]):
+            if d < 0 or d in self.eos or d == r.stop_tok or d == end:
+                return i
+        return k
+
+    def _copy_round(self, r):
+        """r decodes alone: when its reply repeats its history (copy_draft.Copier), one round verifying the source's next
+        tokens instead of the MTP drafts → True; else False (an MTP round). Not while thinking runs under a budget or the
+        loop guard (module doc)."""
+        if r.thinking and self.think_end is not None and (r.budget is not None or self.loop_guard):
+            return False
+        cp, t1 = self.copy, time.perf_counter()
+        m = cp.propose(r)  # (source, width + 1 tokens)
+        k = self._copy_len(r, m[1]) if m else 0
+        if k < MIN_COPY:
+            if m:
+                cp.stop(r)
+            cp.t["miss"] += time.perf_counter() - t1
+            cp.c["miss"] += 1
+            return False
+        cp.t["hit"] += time.perf_counter() - t1
+        cp.c["hit"] += 1
+        src, prop = m
+        if r.pend != self.depth:  # the drafts the round leaves: the full depth
+            self.eng.spec_depth(r.slot.i, self.depth)
+            r.pend = self.depth
+        toks = self.eng.spec_copy(r.slot.i, prop[:k])
+        st = self.stats  # /metrics: a sequence-round with k drafts verified (vLLM's counters)
+        st["drafts"] += 1
+        st["draft_tokens"] += k
+        st["accepted"] += len(toks) - 1
+        n = r.cpn
+        n[0], n[1], n[2], n[3] = n[0] + 1, n[1] + (len(toks) == k + 1), n[2] + k + 1, n[3] + len(toks)
+        r.slot.hist += [r.last] + toks[:-1]  # kept verify rows: the old last token and the kept copies
+        r.hlast = toks[-1]  # the head pass ran with it
+        cp.after(r, src, k, toks, len(toks) == k + 1 and toks[-1] == prop[k])
+        out = self._think(r, list(toks))
+        r.last = out[-1]
+        out = self._after_think(r, out)
+        if r.last != toks[-1] or r.state != "decode":  # the server put another token there: no copy goes on
+            cp.stop(r)
+        if r.state in ("decode", "inject"):
+            self._emit(r, out)
+        return True
 
     def _emit(self, r, toks):
         if r.prefix_out:  # tool_choice forcing, thinking off: the forced tokens ended the prompt; they go out first
@@ -737,7 +820,9 @@ class Scheduler:
         line = (f"#{r.id}{' ' + r.label if r.label else ''} · prompt {len(r.prompt):,} (reused {r.cached:,}{via}) · "
                 f"first token {ttft:.2f} s · output {r.n_out:,} · {tps:.1f} tok/s · "
                 f"{(r.accepted + r.rounds) / max(r.rounds, 1):.2f} tokens/round · depth {r.verified / max(r.rounds, 1):.1f} · {why}"
-                + (f" · thinking closed ({r.forced})" if r.forced else ""))
+                + (f" · thinking closed ({r.forced})" if r.forced else "")
+                + (f" · copy {r.cpn[0]} rounds ({r.cpn[1]} whole, {r.cpn[3]:,} tokens of {r.cpn[2]:,} rows)"
+                   if r.cpn[0] else ""))
         (qlog.ok if why in ("stop", "length") else qlog.warn)("req", line)
 
     # ---- loop ------------------------------------------------------------------------------------------------
@@ -788,6 +873,8 @@ class Scheduler:
                 r.t_chunk = time.time()
                 self._kv_guard(self._prefill_chunk, r)
                 self.chunk_s = time.time() - r.t_chunk
+                if self.copy is not None:  # P168: the copy index takes the chunk's tokens
+                    self._copy_sync(r.slot)
                 self.tower_turn = True
                 self._prev = None
             for r in [r for r in self.running if r.state == "inject"]:

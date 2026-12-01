@@ -286,6 +286,8 @@ All settings and their defaults are in [`serve.toml`](serve.toml) (with comments
 | `server.draft_depth` | `4` | MTP drafts a round |
 | `server.drain_seconds` | `30` | Time running requests get on stop |
 | `server.plain_specials` | `true` | Special-token text a client wrote stays text (see API) |
+| `decode.copy` | `false` | Copy rounds (P168): a request decoding alone whose reply repeats text of its history verifies that text's continuation instead of the MTP drafts — greedy: the same tokens; sampled: the same distribution but not the same text, and a seed then gives another text alone than in a batch (so off) |
+| `decode.copy_rows` / `copy_match` | `16` / `8` | Verify rows of a copy round at most (2 … 16, the GDN verify records); tokens the reply must repeat before a copy is tried |
 | `model.yarn_factor` | `4.0` | YaRN factor of the attention layers' RoPE (≤ 1 = off, the checkpoint's own 262,144 positions); `server.context` ≤ 262,144 × factor |
 | `model.yarn_ramp` | `262144` | Length the YaRN correction range is computed from (262,144 as HF transformers; vLLM's M-RoPE uses the window — in our needle runs that missed 2 of 30 at 512K) |
 | `thinking.budget_low` / `_medium` / `_xhigh` | `0` | Thinking-token budget per effort level (0 = none) |
@@ -385,7 +387,7 @@ name both, a picture sent again to be reused from the cache and another picture 
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 21 numbered patches, one line each, all on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 22 numbered patches, one line each, all on by
 default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
 arithmetic must be bitwise equal to the base (patch_check); the MTP ones (6, 16) change only the drafts or how many are
 kept, never the output distribution.
@@ -399,6 +401,7 @@ kept, never the output distribution.
 | 12–14, 17 | Decode: lossless 12-bit copies of bf16 weights (HC, linears, router) and a 4-bit copy of the experts' scales |
 | 15, 21, 22 | Decode: HC reads its weights while the all-reduce before it finishes, QSA attention and merge in one kernel at long context, a faster router |
 | 19 | Sampling from each vocabulary half's top-64 (kernels only; not wired into the engine) |
+| 168 | Copy rounds (engine `spec_copy`; the server uses them only with `decode.copy`, off by default) |
 
 ## Layout
 
