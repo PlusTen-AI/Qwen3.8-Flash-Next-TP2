@@ -35,7 +35,7 @@ constexpr int kUpKs = kHcRank / 16, kUpTiles = D / 16, kUpWarps = 4;  // 20 k-st
 constexpr int kXsW = 132, kLsW = 164;  // smem row pitch in 32-bit words (≡ 4 mod 32 → conflict-free B fragments)
 constexpr int kPleHeads = 16, kPleDim = 160, kPleRowB = 80, kPleSclB = 10, kKvN = D + H;  // kv rows 12800
 
-constexpr int kPleChunk = 1024;                      // PLE rows per pass above kChunkM (workspace rows)
+constexpr int kPleChunk = kPleCinRows;               // PLE rows per pass above kChunkM (workspace rows)
 // HC: from this M on the prefill kernels are faster than 64-row passes of the decode kernels (GB10: 365 vs 470 µs at
 // M = 384, 330 vs 272 µs at 256 — the large-M down kernel walks all of K in one CTA). Both give the same bits.
 constexpr int kHcBigRows = 384;

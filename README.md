@@ -279,7 +279,7 @@ All settings and their defaults are in [`serve.toml`](serve.toml) (with comments
 | `paths.worker_repo` | same as the head | Where the repo is copied on the worker |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port (`server.host` 0.0.0.0); with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.served_name` | `Qwen/Qwen3.8-Flash-Next` | The model name in the API |
-| `server.slots` | `8` | Requests served at the same time |
+| `server.slots` | `8` | Requests served at the same time; `slots × (draft_depth + 1)` ≤ 128 (16 at depth 4) |
 | `server.context` | `655360` | Tokens a request (prompt + output); up to 1,048,576 (needs `model.yarn_factor` 4) |
 | `server.max_tokens` | `131072` | Reply tokens of a request that sends no `max_tokens` (0 = all the room left); a request's own value wins |
 | `server.chunk` | `16384` | Prompt rows a prefill step |

@@ -128,7 +128,8 @@ def load(root=REPO, overrides=(), env=None):
     return s
 
 
-LOGIT_ROWS = 64  # rows one engine step can return logits for (engine/tests/bind/engine.cpp: min(chunk, 64))
+LOGIT_ROWS = 128  # rows one engine step can return logits for (engine/tests/bind/engine.cpp: min(chunk, 128));
+                  # 16 slots at depth 4 = 80 rows
 MAX_DEPTH = 15   # drafts per round: the GDN verify records hold the last token + up to 15 drafts (gdn.h kGdnRecRows)
 
 
@@ -144,7 +145,7 @@ def check_rows(sv):
     rows, cap = sv["slots"] * (d + 1), min(LOGIT_ROWS, sv["chunk"])
     if rows > cap:
         raise SettingsError(f"server.slots × (server.draft_depth + 1) = {sv['slots']} × {d + 1} = {rows} verify rows "
-                            f"> {cap} (the engine's logit rows per step: min(64, server.chunk)) — at most "
+                            f"> {cap} (the engine's logit rows per step: min({LOGIT_ROWS}, server.chunk)) — at most "
                             f"{cap // (d + 1)} slots at depth {d}")
 
 

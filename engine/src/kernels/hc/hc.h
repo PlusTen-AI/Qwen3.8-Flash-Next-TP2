@@ -55,8 +55,10 @@ const bf16* hc_last_lora();              // [M, 320] lora of the last hc_combine
 size_t hc_pack_bytes(const HcW& w);
 std::string hc_pack_stats();
 const bf16* ple_last_kv(const PleW* w);  // [M, 12800] key ‖ value projection of the last ple_apply (M ≤ 1024)
-// [M, 10240] conv inputs of the last ple_apply with M ≤ 64 (row m = row m of the call): what the conv state keeps
-// (last 9 rows), used to rebuild the state after a speculative verify step (Engine::commit)
+// [M, 10240] conv inputs of the last ple_apply with M ≤ kPleCinRows (one pass of the decode or the prefill kernels —
+// the same bits; row m = row m of the call): what the conv state keeps (last 9 rows), used to rebuild the state after
+// a speculative verify step (Engine::commit)
+constexpr int kPleCinRows = 1024;
 const bf16* ple_last_cin(const PleW* w);
 // n-gram ids [M, 16] int64 (same hash as ple_lookup)
 void ple_ngram_ids(const PleW* w, const int* ids, const int* prev, long long* out, int M, cudaStream_t s);

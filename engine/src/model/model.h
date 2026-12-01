@@ -61,7 +61,8 @@ struct EngineCfg {
   int slots = 4;        // sequences with resident state
   int ctx = 32768;      // tokens per slot (QSA caches)
   int max_rows = 64;    // M per step (prefill chunks: up to 8192)
-  int logit_rows = 64;  // rows that can get logits in one step (decode / verify); prefill returns the last row only
+  int logit_rows = 128;  // rows that can get logits in one step (decode / verify: 16 slots × 5 at draft depth 4 =
+                         // 80); prefill returns the last row only. ≈ 2.85 MiB of buffers a row (lg_half_, lg_, qbuf_)
   bool mtp = true;      // load the MTP draft head (≈0.8 GB per rank, its own QSA cache per slot)
   // QSA RoPE (kernels/qsa/qsa.h QsaRope, table rows = ctx ≤ kQsaMaxPos): YaRN factor (≤ 1: plain RoPE) and the length
   // its correction range comes from (262,144: the checkpoint's original_max_position_embeddings, as HF; vLLM's

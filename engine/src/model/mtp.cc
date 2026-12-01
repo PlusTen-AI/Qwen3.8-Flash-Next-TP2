@@ -279,8 +279,10 @@ const float* Engine::verify(const std::vector<int>& ids, const std::vector<int>&
   const int B = int(slot.size()), M = int(ids.size());
   if (!mtp_) qlog::fail("verify", "MTP head not loaded (EngineCfg.mtp)");
   if (int(seq_start.size()) != B + 1 || B > c_.slots) qlog::fail("verify", "bad input · B %d", B);
-  // the PLE record reads the decode path's conv inputs (ple_last_cin: M ≤ 64)
-  if (M > kDecodeRows) qlog::fail("verify", "%d rows > %d (the verify step takes the decode path)", M, kDecodeRows);
+  // Above 64 rows (e.g. 16 sequences × 5) the step runs the prefill kernels of linear, MoE, QSA and PLE: the same bits
+  // per row (spec_check --cases wide). The PLE record reads the call's conv inputs (ple_last_cin: one pass, ≤ 1,024 rows);
+  // the logits rows (≤ logit_rows) are checked by step().
+  if (M > kPleCinRows) qlog::fail("verify", "%d rows > %d (PLE conv inputs of one pass)", M, kPleCinRows);
   spec_pos0_.assign(B, 0), spec_rows_.assign(B, 0);
   for (int b = 0; b < B; b++) {
     const int rows = seq_start[b + 1] - seq_start[b];

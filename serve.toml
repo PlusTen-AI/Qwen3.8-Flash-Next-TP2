@@ -36,8 +36,8 @@ image = "qwen38-plus"
 served_name = "Qwen/Qwen3.8-Flash-Next"
 host = "0.0.0.0"
 port = 8888
-slots = 8               # requests served at the same time
-# (a round verifies every decoding slot's last token + drafts in one step: slots × (draft_depth + 1) ≤ 64 rows)
+slots = 8               # requests served at the same time (up to 16 at draft_depth 4)
+# (a round verifies every decoding slot's last token + drafts in one step: slots × (draft_depth + 1) ≤ 128 rows)
 context = 655360        # tokens per request (prompt + output); up to 1,048,576 with model.yarn_factor 4
 # Reply tokens (thinking + answer) of a request that sends no max_tokens / max_completion_tokens; 0 = all the room
 # left in the context. A request's own value wins (cut to the room as vLLM does).
