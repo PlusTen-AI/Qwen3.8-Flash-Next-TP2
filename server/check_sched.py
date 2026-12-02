@@ -198,7 +198,7 @@ for fixed in (True, False):
     eng = FakeEngine()
     sc = S.Scheduler(eng, {EOS}, 4, 1 << 20, 1024, "4", checkpoints=2)
     if not fixed:  # the old rule: only idle slots' checkpoints make room
-        def old_alloc(s, avoid=(), sc=sc):
+        def old_alloc(s, avoid=(), more=0, sc=sc):
             if not sc.ck_free:
                 idle = [c for c, o in sc.ck_owner.items() if sc.slots[o].req is None]
                 if not idle:

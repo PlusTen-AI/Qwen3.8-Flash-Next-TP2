@@ -262,29 +262,38 @@ class Scheduler:
             best = min(free, key=lambda s: s.used)
         s = best
         if self.kv is not None:
+            low = L + 2 * self.depth + 1  # the prompt, its first token's drafts and the first round's
             T = min(self.ctx, L + min(r.max_tokens, self.out_reserve) + 2 * self.depth + 1)
-            if self.kv.kv_need(L + 2 * self.depth + 1) > self.kv.kv_total():
+            if self.kv.kv_need(low) > self.kv.kv_total():
                 r.error = (f"the prompt ({L:,} tokens) does not fit in the server's cache memory "
                            f"({self.kv.kv_total() * 2 // 1024:,} GiB)")
                 r.state = "done"
                 r.push([], "error")
                 return None
             while self.kv.kv_need(T) > self.kv.kv_total():
-                T -= 1024
+                T = max(low, T - 1024)  # never below what the prompt maps
             if how in ("reset", "share"):  # the slot is emptied: what only it maps comes back
                 held, extra = (self.kv.kv_full(n) if how == "share" else 0), self.kv.kv_sole(s.i)
                 avoid = [src[1]] if how == "share" else []
+                need = max(0, self.kv.kv_need(T) - held)
             else:
                 held, extra, avoid = self.kv.kv_held(s.i), 0, [how] if isinstance(how, int) else []
-                if how != "cur" and self.kv.kv_sole(s.i) < held:  # going back below shared caches: copies
-                    held -= self.kv.kv_need(0)
-            if not self._kv_room(max(0, self.kv.kv_need(T) - held), s, extra, avoid):
+                need = max(0, self.kv.kv_need(T) - held)
+                # going back below caches another slot still maps (engine kv_cut): each array's shared chunks are its
+                # first ones (kv_full of the shared count); those at or past n's first write leave the slot but not the
+                # pool — one is copied, the rest mapped again as the prompt grows. Their count is `cut`; at most one
+                # copy per array (≤ kv_need(0)) is taken at once even when the slot holds more than it will need
+                cut = 0 if how == "cur" else max(0, held - self.kv.kv_sole(s.i) - self.kv.kv_full(n))
+                if cut:
+                    need = max(self.kv.kv_need(T) - held + cut, min(cut, self.kv.kv_need(0)))
+            if not self._kv_room(need, s, extra, avoid):
                 return False
             r.kv_tok = T
         if how in ("reset", "share"):
             self.eng.reset(s.i)
             self._ck_keep(s, -1)
             s.hist = []
+        fell = False  # the share or load had no room: the prompt is read from its start
         if how == "share":
             d, cid = src
             got = self._kv_try(self.eng.ckpt_share, s.i, cid)
@@ -293,20 +302,24 @@ class Scheduler:
                 if cid in self.ck_time:
                     self.ck_time[cid] = time.time()
             else:  # the pool had no room for the copies (both ranks threw before any change): read it all
-                how, n = "reset", 0
+                how, n, fell = "reset", 0, True
         elif how != "reset" and how != "cur":
             got = self._kv_try(self.eng.ckpt_load, s.i, how)
             if got is None:  # no room for the copies of shared caches it goes back below: read it all
                 self.eng.reset(s.i)
                 self._ck_keep(s, -1)
                 s.hist = []
-                how, n = "reset", 0
+                how, n, fell = "reset", 0, True
             else:
                 assert got == n, (got, n)
                 s.hist = s.hist[:n]
                 self._ck_keep(s, n)  # the ones above n are about to be overwritten
                 if how in self.ck_time:
                     self.ck_time[how] = time.time()
+        # reading it all maps the whole reservation (the room above was for the share / the load): asked again, else the
+        # request waits (the slot stays empty)
+        if fell and self.kv is not None and not self._kv_room(self.kv.kv_need(r.kv_tok), s):
+            return False
         r.reuse = (how if how in ("cur", "reset") else "shared" if how == "share" else
                    "own" if how == s.i else "checkpoint")
         if r.media is not None or s.media:  # the request's RoPE positions and media rows (or back to plain)
@@ -370,22 +383,26 @@ class Scheduler:
         → the requests that go on"""
         if self.kv is None or os.environ.get("Q38_TEST_KV_NOGROW") == "1":  # test: let the engine meet a full pool
             return rs, ks
-        keep = []
-        for r, k in zip(rs, ks):
-            want = len(r.slot.hist) + 2 * k + 2
-            if want > r.kv_tok:
-                T = min(self.ctx, max(want, r.kv_tok + self.out_reserve))
-                while T > want and self.kv.kv_need(T) > self.kv.kv_total():
-                    T -= 1024
-                r.kv_tok = 0  # out of the promises: it asks for all it still has to map
-                if not self._kv_room(max(0, self.kv.kv_need(T) - self.kv.kv_held(r.slot.i)), r.slot):
-                    qlog.warn("req", f"#{r.id}: the cache memory is full — reply ends at {r.n_out:,} tokens")
-                    r.push([], "length")
-                    self._finish(r, "length")
-                    continue
-                r.kv_tok = T
-            keep.append((r, k))
+        K = max(ks)  # Engine::spec_round maps each sequence's pos + its verified drafts + the round's deepest drafts + 2
+        keep = [(r, k) for r, k in zip(rs, ks) if self._kv_reserve(r, len(r.slot.hist) + k + K + 2)]
         return [r for r, _ in keep], [k for _, k in keep]
+
+    def _kv_reserve(self, r, want):
+        """r is about to map positions < want: past its reservation it takes another output_reserve tokens (at least
+        want), or ends (length) when the pool has no room → whether it goes on"""
+        if self.kv is None or want <= r.kv_tok or os.environ.get("Q38_TEST_KV_NOGROW") == "1":
+            return True
+        T = min(self.ctx, max(want, r.kv_tok + self.out_reserve))
+        while T > want and self.kv.kv_need(T) > self.kv.kv_total():
+            T = max(want, T - 1024)  # never below what the call maps
+        r.kv_tok = 0  # out of the promises: it asks for all it still has to map
+        if not self._kv_room(max(0, self.kv.kv_need(T) - self.kv.kv_held(r.slot.i)), r.slot):
+            qlog.warn("req", f"#{r.id}: the cache memory is full — reply ends at {r.n_out:,} tokens")
+            r.push([], "length")
+            self._finish(r, "length")
+            return False
+        r.kv_tok = T
+        return True
 
     def _kv_guard(self, fn, arg):
         """run fn(arg); the engine's KvFull (a call needed chunks the pool did not have — thrown before the call changed
@@ -424,8 +441,9 @@ class Scheduler:
         self.ck_time.pop(cid, None)
         self.ck_free.append(cid)
 
-    def _ck_alloc(self, s, avoid=()):
-        """a pool buffer for slot s: a free one (with the shared KV pool also its memory, _kv_room), else the least
+    def _ck_alloc(self, s, avoid=(), more=0):
+        """a pool buffer for slot s: a free one (with the shared KV pool also its memory, _kv_room — plus `more` chunks:
+        the free buffers taken for the same step, whose chunks that step maps too), else the least
         recently used one of the pool whoever holds it (a busy slot's checkpoints serve a later request as an idle
         slot's do), except the boundary buffers of the prompts being read (rewritten every chunk) and `avoid` (taken for
         the same step) — the new checkpoint is saved over that one: the engine forgets it (its holder's reset leaves
@@ -435,7 +453,7 @@ class Scheduler:
         keep = {x.ck_prog for x in self.running if x.state == "prefill"} | set(avoid)
         if self.ck_free:
             cid = self.ck_free.pop()
-            if self.kv is not None and not self._kv_room(self.kv.ckpt_chunks(), s, 0, keep | {cid}):
+            if self.kv is not None and not self._kv_room(self.kv.ckpt_chunks() + more, s, 0, keep | {cid}):
                 self.ck_free.append(cid)
                 return None
         else:
@@ -480,11 +498,14 @@ class Scheduler:
 
     def _ck_snaps(self, r, c0, c1):
         """(row, buffer) of this chunk's planned checkpoints (rows c0 … c1 − 1), registered with the slot"""
-        out = []
+        out, fresh = [], 0  # fresh: free buffers among them (the step maps their chunks; a reused one has its own)
         for d in r.ck_plan:
             if c0 <= d < c1:
-                cid = self._ck_alloc(r.slot, [c for _, c in out])
+                new = bool(self.ck_free)
+                more = fresh * self.kv.ckpt_chunks() if self.kv is not None else 0
+                cid = self._ck_alloc(r.slot, [c for _, c in out], more)
                 if cid is not None:
+                    fresh += new
                     out.append((d - c0, cid))
                     r.slot.ck[cid], r.slot.nxt[cid] = d, r.key[d]
         return out
@@ -919,7 +940,9 @@ class Scheduler:
                 self.tower_turn = True
                 self._prev = None
             for r in [r for r in self.running if r.state == "inject"]:
-                self._kv_guard(self._inject, r)
+                # the forced tokens' rows and the drafts after them (spec_rest): positions < hist + len(T) + depth + 1
+                if self._kv_reserve(r, len(r.slot.hist) + len(r.inj) + self.depth + 1):
+                    self._kv_guard(self._inject, r)
                 self._prev = None
             dec = [r for r in self.running if r.state == "decode"]
             if dec:

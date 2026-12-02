@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 0.1.7 — 2026-12-02
+- KV pool: a prompt going on from a checkpoint below caches another slot still shares is let in only when the pool has room for the chunks it must map again (it counted only the copies); when such a checkpoint or a shared prefix cannot be taken after all, reading the prompt from its start asks for its room again (or waits) instead of going ahead.
+- KV pool: two prefix checkpoints taken in the same prefill chunk each get their own room (both were checked against the same free chunks: with room for one, the request ended with "the server's cache memory is full").
+- KV pool: a reply's reservation always covers what the engine maps — a forced tool call's tokens and the drafts after them, a round whose sequences verify different draft counts, and a prompt that only just fits the pool (its reservation was cut by up to 1,024 tokens below what it maps).
+- The pool size both ranks agree on is gathered after its host copy has landed (one stream; was a race only at start).
+- Start: rank 0 waits for rank 1's NCCL bootstrap up to `Q38_BOOT_TIMEOUT_S` (900 s) and its RDMA link up to 300 s, then stops instead of waiting forever.
+- The engine module is rebuilt when a source's content changes (sha256 of every input kept beside the module), not only when a file is newer than the module.
+
 ## 0.1.6 — 2026-12-01
 - Decode rounds (P201 step_graph, P380 dec_pdl, P383 graph_split, on by default): the verify step and the MTP head passes run from CUDA graphs (one per shape, the verify graph in two parts so its launch hides under the GPU), their host inputs go as one copy per array and a round's per-sequence copies as one kernel (was ~200 small copies a round), a round waits on the host only for the accept and the drafts, and the step's remaining plain launches (decode linears, GDN core, small all-reduces, the head's small kernels) start as programmatic dependents — a round at 8K, depth 4: 35.8 → 33.6 ms alone, 59.1 → 57.9 ms four at once; the same output, bit for bit.
 - Long prompts read faster: at long context each node runs the QSA indexer (the top-512 block selection) for half of a prefill call's rows and the two halves' block lists are exchanged (P024, calls of ≥ 1,024 rows from position 65,536); the same output bits — a 16,384-row chunk at 512K 3,607 → 3,445 ms (−4.5 %), at 128K 3,296 → 3,277 ms.

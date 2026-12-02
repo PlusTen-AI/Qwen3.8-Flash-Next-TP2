@@ -437,7 +437,9 @@ size_t Engine::kv_pool_init(double reserve_gib, double rank0_gib, double max_gib
   const double avail = mem_available_gib();
   const float room = float(avail - reserve_gib - (c_.rank == 0 ? rank0_gib : 0.0));
   float* d = dalloc<float>(3);
-  CUDA_CHECK(cudaMemcpy(d, &room, 4, cudaMemcpyHostToDevice));
+  // on s_, before the gather that reads it (a pageable cudaMemcpy may return before its copy lands, and s_ does not
+  // wait for the legacy stream)
+  CUDA_CHECK(cudaMemcpyAsync(d, &room, 4, cudaMemcpyHostToDevice, s_));
   comm_->all_gather_f32(d, d + 1, 1, s_);
   float both[2];
   CUDA_CHECK(cudaMemcpyAsync(both, d + 1, 8, cudaMemcpyDeviceToHost, s_));
