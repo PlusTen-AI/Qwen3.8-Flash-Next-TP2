@@ -9,18 +9,20 @@
 namespace q38 {
 
 // Row limit of every call (workspaces are allocated once for it). Small M runs the decode kernels (64-row passes), large
-// M the prefill kernels (hc_prefill.cuh: HC from 384 rows, PLE above 64) — a row's values are bitwise the same either
+// M the prefill kernels (HC from 384 rows: kernels/mhc/hc_lib.cuh pre; PLE above 64: ple_prefill.cuh) — a row's values are bitwise the same either
 // way (and never depend on M or on the other rows).
 constexpr int kHcMaxRows = 8192;
 
 // ---- hyper-connection GatedResidual ------------------------------------------------------------------------------
-struct HcW {
-  const float* norm = nullptr;   // [10240] hc_norm weight as fp32 (checkpoint fp32 for decoder, bf16 for MTP)
-  const void* down = nullptr;    // [320 (+4 inject) , 10240] bf16, kernel layout
-  const void* up = nullptr;      // [10240, 320] bf16, kernel layout
-  bool inject = true;            // false for the final mixer
-  const void* pk = nullptr;      // P2415 hc_pack12: lossless 12-bit copy of down (lora rows) and up for the decode kernels
+// the hyper-connection library's HC skeleton (common kernels/mhc/hc_lib.h / hc_lib.cuh) with this policy
+struct HcPolicy {
+  static constexpr int kHidden = q38::kHidden, kStreams = q38::kStreams, kRank = kHcRank, kMaxRows = kHcMaxRows;
+  static constexpr float kEps = q38::kEps;
 };
+}  // namespace q38
+#include "kernels/mhc/hc_lib.h"
+namespace q38 {
+using HcW = hclib::HcW;  // norm, down, up, inject, pk (P2415 hc_pack12: lossless 12-bit copy of down / up)
 HcW hc_upload(const Weights& W, const std::string& prefix, bool inject);  // prefix ".../attn_hyper_connection"
 
 // If bo != nullptr: X ← combine(X, bo [M,2560], inj_prev [M,4] or nullptr = unit weight). Then

@@ -40,6 +40,7 @@
 #include "core/log.h"
 #include "model/patches.h"
 #include "kernels/misc/p380_pdl.cuh"
+#include "kernels/expert/fmt_nvfp4.cuh"
 
 namespace q38 {
 
@@ -166,11 +167,10 @@ __device__ __forceinline__ void mma(float c[4], uint32_t a0, uint32_t a1, uint32
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {  // bf16x2, subnormals kept (no .ftz for bf16)
-  uint32_t d;
-  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
-  return d;
-}
+// NVFP4 W4A16 dequant (common kernels/expert/fmt_nvfp4.cuh): e4m3 scales → s·2^118 broadcasts, codes → fp4·s·2^-8
+using expert::nvfp4::dq_fp4;
+using expert::nvfp4::hmul2;
+using expert::nvfp4::sc_fp4;
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 // vLLM silu_and_mul: bf16(silu(g)) · u rounded to bf16; g, u already bf16 values
 __device__ __forceinline__ bf16 silu_mul(float g, float u) {
@@ -181,25 +181,11 @@ __device__ __forceinline__ bf16 silu_mul(float g, float u) {
 __host__ __device__ __forceinline__ int frag_off(int k) {
   return (k & ~31) + ((k & 7) >> 1) * 8 + ((k >> 4) & 1) * 4 + ((k >> 3) & 1) * 2 + (k & 1);
 }
-// NVFP4 scales of rows r / r+8 (e4m3 bytes in the low 16 bits) → bf16x2 broadcasts of s·2^118
-__device__ __forceinline__ void sc_fp4(uint32_t two, uint32_t& lo, uint32_t& hi) {
-  const uint32_t bits = (__byte_perm(two, 0, 0x4140) << 4) + 0x77007700u;
-  lo = __byte_perm(bits, 0, 0x1010);
-  hi = __byte_perm(bits, 0, 0x3232);
-}
 // MXFP8 scales of rows r / r+8 (stored ue8m0+120) → bf16x2 broadcasts of 2^(s-7)
 __device__ __forceinline__ void sc_fp8(uint32_t two, uint32_t& lo, uint32_t& hi) {
   const uint32_t bits = __byte_perm(two, 0, 0x4140) << 7;
   lo = __byte_perm(bits, 0, 0x1010);
   hi = __byte_perm(bits, 0, 0x3232);
-}
-// 8 fp4 codes [a6,a4,a2,a0,a7,a5,a3,a1] → A fragment (bf16x2 ×4) = fp4·s·2^-8 exactly
-__device__ __forceinline__ void dq_fp4(uint32_t q, uint32_t lo, uint32_t hi, uint32_t a[4]) {
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const uint32_t w = q << (4 * j);
-    a[j] = hmul2((w & 0x80008000u) | ((w & 0x70007000u) >> 6), (j & 1) ? hi : lo);  // fp4·2^-126 × s·2^118
-  }
 }
 // 8 e4m3 bytes (w0 = a0..a3, w1 = a4..a7) → A fragment = e4m3·2^(s-127) exactly
 __device__ __forceinline__ uint32_t e4m3x2(uint32_t w, uint32_t sel) {
@@ -853,17 +839,6 @@ std::vector<uint8_t> need(const Weights& W, const std::string& name, std::vector
   }
   return b;
 }
-inline uint8_t nib(const uint8_t* row, int k) { return (row[k >> 1] >> ((k & 1) * 4)) & 15; }
-// NVFP4 A fragment word: rows lo (a0,a1,a4,a5) / hi (a2,a3,a6,a7), k-step ks, lane q → codes [a6,a4,a2,a0,a7,a5,a3,a1]
-inline uint32_t fp4_word(const uint8_t* lo, const uint8_t* hi, int ks, int q) {
-  const int k = 16 * ks + 2 * q;
-  const uint8_t a[8] = {nib(lo, k), nib(lo, k + 1), nib(hi, k), nib(hi, k + 1),
-                        nib(lo, k + 8), nib(lo, k + 9), nib(hi, k + 8), nib(hi, k + 9)};
-  const int order[8] = {6, 4, 2, 0, 7, 5, 3, 1};
-  uint32_t w = 0;
-  for (int i = 0; i < 8; i++) w |= uint32_t(a[order[i]]) << (4 * i);
-  return w;
-}
 // router bf16 [512, 2560] (bf16 pairs) → k_route fragments [32][160][32] × {W[r][k..], W[r+8][k..], W[r][k+8..], W[r+8][k+8..]}
 std::vector<uint4> router_frags(const uint32_t* src) {
   std::vector<uint4> rt(size_t(TR) * KS1 * 32);
@@ -950,7 +925,7 @@ MoeW* moe_upload(const Weights& W, const std::string& p, bool mtp) {
         const uint8_t* lo = wg.data() + size_t(8 * i + r) * (H / 2);
         const uint8_t* hi = wu.data() + size_t(8 * i + r) * (H / 2);
         for (int ks = 0; ks < KS1; ks++) {
-          for (int q = 0; q < 4; q++) w13[((size_t(i) * (KS1 / 4) + ks / 4) * 32 + 4 * r + q) * 4 + ks % 4] = fp4_word(lo, hi, ks, q);
+          for (int q = 0; q < 4; q++) w13[((size_t(i) * (KS1 / 4) + ks / 4) * 32 + 4 * r + q) * 4 + ks % 4] = expert::nvfp4::pack_word(lo, hi, ks, q);
           s13[((size_t(i) * 8 + r) * KS1 + ks) * 2 + 0] = sgt[size_t(8 * i + r) * KS1 + ks];
           s13[((size_t(i) * 8 + r) * KS1 + ks) * 2 + 1] = sup[size_t(8 * i + r) * KS1 + ks];
         }
@@ -960,7 +935,7 @@ MoeW* moe_upload(const Weights& W, const std::string& p, bool mtp) {
         const uint8_t* lo = wd.data() + size_t(16 * n + r) * (I / 2);
         const uint8_t* hi = wd.data() + size_t(16 * n + r + 8) * (I / 2);
         for (int ks = 0; ks < KS2; ks++) {
-          for (int q = 0; q < 4; q++) w2[((size_t(n) * (KS2 / 4) + ks / 4) * 32 + 4 * r + q) * 4 + ks % 4] = fp4_word(lo, hi, ks, q);
+          for (int q = 0; q < 4; q++) w2[((size_t(n) * (KS2 / 4) + ks / 4) * 32 + 4 * r + q) * 4 + ks % 4] = expert::nvfp4::pack_word(lo, hi, ks, q);
           s2[((size_t(n) * 8 + r) * KS2 + ks) * 2 + 0] = sdn[size_t(16 * n + r) * KS2 + ks];
           s2[((size_t(n) * 8 + r) * KS2 + ks) * 2 + 1] = sdn[size_t(16 * n + r + 8) * KS2 + ks];
         }
@@ -1128,8 +1103,9 @@ void moe_forward(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, 
 }
 
 namespace {
-__global__ void k_silu_mul(const bf16* gu, bf16* h, int M, int n, int pdl) {
-  if (pdl) p380::enter();  // P380
+template <bool PDL = false>
+__global__ void k_silu_mul(const bf16* gu, bf16* h, int M, int n) {
+  if constexpr (PDL) p380::enter();  // P380
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < M * n; i += gridDim.x * blockDim.x) {
     const int m = i / n, j = i % n;
     h[i] = silu_mul(__bfloat162float(gu[size_t(m) * 2 * n + j]), __bfloat162float(gu[size_t(m) * 2 * n + n + j]));
@@ -1138,8 +1114,8 @@ __global__ void k_silu_mul(const bf16* gu, bf16* h, int M, int n, int pdl) {
 }  // namespace
 
 void moe_silu_mul(const bf16* gu, bf16* h, int M, int n, cudaStream_t s) {
-  const bool pdl = p380::on(M);
-  p380::launch(pdl, k_silu_mul, dim3(cdiv(M * n, 256)), dim3(256), 0, s, gu, h, M, n, int(pdl));
+  if (p380::on(M)) p380::launch(k_silu_mul<true>, dim3(cdiv(M * n, 256)), dim3(256), 0, s, gu, h, M, n);
+  else k_silu_mul<<<cdiv(M * n, 256), 256, 0, s>>>(gu, h, M, n);
   CUDA_CHECK(cudaGetLastError());
 }
 

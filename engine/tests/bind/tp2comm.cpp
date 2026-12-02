@@ -1,4 +1,5 @@
-// Test binding for the TP2 communicator (engine/src/comm.cc): init + timed small all-reduces / all-gathers.
+// Test binding for the TP2 communicator (the common core/comm.cc: P001 RDMA all-reduces, NCCL with it off): init + timed
+// small all-reduces.
 #include <torch/extension.h>
 
 #include <memory>

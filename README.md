@@ -45,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.2.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
@@ -143,18 +143,18 @@ reused):
 
 - **Against the reference deployment** (vLLM 0.32 serving this checkpoint at TP 2, its forward passes dumped layer
   by layer): the engine teacher-forced through the same requests, logits and every layer's state compared, with the
-  reference against itself as the noise floor ([engine/tests/e2e.py](engine/tests/e2e.py)); images and videos the same
-  way ([engine/tests/vision_e2e.py](engine/tests/vision_e2e.py)); the chat template's prompt tokens exactly the
+  reference against itself as the noise floor (0.1.x; the dumps and those comparison tools are not kept — the golden
+  stages below hold the bits since); images and videos the same way; the chat template's prompt tokens exactly the
   reference's ([server/check_chat.py](server/check_chat.py)).
 - **Every speed patch, on against off, bitwise** ([engine/tests/patch_check.py](engine/tests/patch_check.py)): logits
   of prefill and decode steps.
-- **1.1.0 against 0.1.7** (the engine's golden stages, recorded from 0.1.7): the same bits in all 15 — long prefill
+- **1.2.0 against 0.1.7** (the engine's golden stages, recorded from 0.1.7): the same bits in all 15 — long prefill
   chunks, decode, multi-row steps, MTP and copy rounds, sampled and batched tokens.
-- **Speculative decoding is plain decoding** ([engine/tests/spec_check.py](engine/tests/spec_check.py)): greedy MTP
-  rounds give plain greedy's tokens with the fp32 logits rows bitwise; a seed gives the same tokens alone and in a
-  batch, also when the draft depth changes every round.
-- **Cache reuse is a cold read** ([engine/tests/snap_check.py](engine/tests/snap_check.py)): a prompt continued from a
-  prefix checkpoint gives the same bits as reading it whole.
+- **Speculative decoding is plain decoding**: greedy MTP rounds give plain greedy's tokens with the fp32 logits rows
+  bitwise; a seed gives the same tokens alone and in a batch (checked through 1.1.0 by the engine's own spec_check;
+  since the engine runs on the common frame, its rounds are core/spec's and the golden stages above carry them).
+- **Cache reuse is a cold read** ([engine/tests/patch_check.py](engine/tests/patch_check.py)'s checkpoint stage): a
+  prompt continued from a prefix checkpoint gives the same bits as reading it whole.
 - **Streamed tool calls against vLLM's own streaming path**, step by step ([server/check_stream.py](server/check_stream.py)),
   and the API against vLLM's behaviour ([checks/api_parity.py](checks/api_parity.py)).
 - **The running server** ([checks/](checks/)): API paths, the same text for a seed sent twice and for greedy alone and four at once, reuse across
@@ -403,32 +403,34 @@ name both, a picture sent again to be reused from the cache and another picture 
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 27 numbered patches, one line each, all on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 46 numbered patches, one line each, 41 on by
 default (125 is the server's KV pool switch). The base implementation always stays; a patch adds a variant and has an
 off switch. A patch that changes arithmetic must be bitwise equal to the base (patch_check); the MTP ones (801, 16)
 change only the drafts or how many are kept, never the output distribution. Numbers are one list across the plus
 engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s); each renumbered line of
-patches.def ends with its earlier number (was P…), and P2606 `route_cta48` still takes its earlier name `route_fast`.
+patches.def ends with its earlier number (was P…); P2606 `route_cta48`, P075 `ar_lanes` and P260 `pf_lanes` still take
+their earlier names `route_fast`, `ar_split_attn` and `ar_overlap`.
 
 | Patches | What they do |
 | --- | --- |
-| 1, 75, 260 | Every bf16 all-reduce over two-rail RDMA; in prefill, all-reduces hidden under the other half's compute |
+| 1, 75, 260, 672, 673 | Every bf16 all-reduce over two-rail RDMA; in prefill, a chunk in two lanes of the common frame, each lane's all-reduces hidden under the other's compute |
+| 61, 76, 77, 79, 98, 114, 115, 118–120, 131, 165, 670, 671, 772, 773 | The common layer's linears and all-reduce: decode linears as programmatic dependents in Qwen's order (P773), one- / two-warp small-step kernels, paired and grouped launches, split prefill linears; an 8192-row lane's all-reduce in one call, posted flag WRITEs, host sequence numbers (off here: P076, P098, P120, P131, P772) |
 | 4, 2119, 2120, 2414, 2503, 2714 | Prefill: HC combine fused into the down pass, faster large GEMM tiles, a shorter GDN recurrence path, the QSA indexer's exact top-512 without a full score buffer (at long context each rank selects half the rows), faster MoE down stores |
 | 16, 801, 2504, 3002 | MTP: drafts read a quantized copy of lm_head, block verification, the GDN commit inside the next verify step, head passes on the last row only |
-| 806 | The prompt's last token rides in its last prefill chunk (the snapshot is taken inside the step) |
 | 13, 1200, 2415, 2605 | Decode: lossless 12-bit copies of bf16 weights (HC, linears, router) and a 4-bit copy of the experts' scales |
 | 2300, 2416, 2606 | Decode: HC reads its weights while the all-reduce before it finishes, QSA attention and merge in one kernel at long context, a faster router |
-| 19 | Sampling from each vocabulary half's top-64 (kernels only; not wired into the engine) |
-| 125 | The KV pool: all requests' caches in one pool of 2 MiB chunks (`patches.kv_pool`, 0.1.7's `server.kv_pool`) |
-| 201, 380, 383 | Decode: the verify step and the MTP head passes from CUDA graphs (host inputs as one copy per array, a round syncs only for the accept and the drafts; the verify graph in two parts so its launch hides under the GPU); the step's remaining plain launches as programmatic dependents |
-| 168 | Copy rounds (engine `spec_copy`; the server uses them with `decode.copy`, on by default) |
+| 19 | Verify, copy rounds and drafts from each vocabulary half's top-64 candidates instead of full logits rows (the same tokens) |
+| 125, 146 | The KV pool: all requests' caches in one pool of 2 MiB chunks (`patches.kv_pool`, 0.1.7's `server.kv_pool`); prefix checkpoints in it |
+| 201, 380, 383 | Decode: the verify step and the MTP head passes from CUDA graphs (host inputs as one pinned copy, a round syncs only for the accept and the drafts; the verify graph in two parts so its launch hides under the GPU); the step's remaining plain launches as programmatic dependents |
+| 168 | Copy rounds (core/spec copy rounds; the server uses them with `decode.copy`, on by default) |
+| 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule |
 
 ## Layout
 
 - `engine/src` — the engine (C++/CUDA): `core` (weights, communication, the KV pool, the engine interface), `model`
   (the step, MTP, `consts.h`, `patches.def`), `kernels/<family>` (linear, MoE, HC, GDN, QSA attention, sampling, RDMA
   all-reduce). Built inside the image at the first start of each machine (cache in `<work>/cache`).
-- `engine/tests` — patch_check, spec_check, snap_check, the comparisons with the reference and the kernel tests
+- `engine/tests` — patch_check, step_prof / conc_prof (the common frame's), step_trace and the kernel tests
   (development).
 - `server` — the HTTP front, the chat front (`chat.py`), the scheduler, the KV guard (`kvguard.py`: admission by the
   pool, the memory watch), the command link between the ranks, settings, and `control.py` (what `start.sh` / `stop.sh`

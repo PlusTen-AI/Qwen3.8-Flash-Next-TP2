@@ -31,19 +31,17 @@ def draft_args(S):
 
 
 def init_extra(S):
-    """init's cfg.extra: YaRN (serve.model.toml [model]), the shared prefix-checkpoint buffers made at init
-    (server.checkpoints; the server's ckpt_init takes them all), rank0_gib (kv_pool_init: what rank 0 keeps beyond
+    """init's cfg.extra: YaRN (serve.model.toml [model]), rank0_gib (kv_pool_init: what rank 0 keeps beyond
     memory_free_gib — 0, as 0.1.7: the vision tower's peak is already held when the pool is taken). S None (tests):
-    the serving YaRN, 8 checkpoint buffers. Refuses a context past 262,144 × the YaRN factor."""
+    the serving YaRN. Refuses a context past 262,144 × the YaRN factor."""
     if S is None:
-        return {"yarn_factor": 4.0, "yarn_ramp": YARN_BASE, "checkpoints": 8, "rank0_gib": 0.0}
+        return {"yarn_factor": 4.0, "yarn_ramp": YARN_BASE, "rank0_gib": 0.0}
     md, ctx = S["model"], S["server"]["context"]
     if ctx > YARN_BASE * max(1.0, float(md["yarn_factor"])):
         import qlog
         qlog.fail("serve", f"server.context {ctx:,} is past 262,144 × model.yarn_factor {md['yarn_factor']} — raise "
                            "the factor (4 for 1,048,576) or lower the context")
-    return {"yarn_factor": float(md["yarn_factor"]), "yarn_ramp": int(md["yarn_ramp"]),
-            "checkpoints": int(S["server"]["checkpoints"]), "rank0_gib": 0.0}
+    return {"yarn_factor": float(md["yarn_factor"]), "yarn_ramp": int(md["yarn_ramp"]), "rank0_gib": 0.0}
 
 
 def wrap(eng, rank, S):

@@ -15,6 +15,8 @@
 // chunk size and stage count are scheduling only (chosen per M), they do not change any row's arithmetic.
 // P013 lin_pack12 (p013_pack12.cuh): with the patch on, a bf16 Lin that holds the 12-bit copy is read from it here
 // (format kPack12); unpacking rebuilds the exact bf16 operands, so every output is bitwise the bf16 copy's.
+// P771 / P098 (p098_lin12_prefill.cuh): a Lin with only the 12-bit copy (lin_make kPack12Only) is read from it at every
+// M — here at M ≤ 64 whatever P013's switch, M > 64 by p098's tiled kernel (or 64-row passes of this one).
 #include <cooperative_groups.h>
 
 #include <algorithm>
@@ -26,10 +28,11 @@
 
 #include "kernels/linear/linear.h"
 #include "core/log.h"
+#include "core/tune.h"
+#include "kernels/expert/fmt_nvfp4.cuh"
 #include "model/patches.h"
-#include "kernels/misc/p380_pdl.cuh"  // P380 dec_pdl
 
-namespace q38 {
+namespace PLUS_NS {
 namespace cg = cooperative_groups;
 
 namespace {
@@ -80,7 +83,6 @@ struct Args {
   float gs;                   // NVFP4: global scale · 2^8, applied to the fp32 sums
   const uint8_t* pb;          // P013: row bases
   const uint32_t *xo, *xe;    // P013: per tile exception offsets, exceptions
-  int pdl;                    // P380: launched as a programmatic dependent (weights before griddepcontrol.wait)
 };
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
@@ -100,25 +102,12 @@ __device__ __forceinline__ void mma(float (&d)[4], const uint32_t (&a)[4], uint3
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// NVFP4 (as moe.cu): e4m3 scales of rows r / r+8 (low 16 bits) → bf16x2 broadcasts of s·2^118; 8 e2m1 codes in nibble
-// order [k6,k4,k2,k0,k7,k5,k3,k1] → bf16x2 (k0,k1) (k2,k3) (k4,k5) (k6,k7) = fp4·s·2^-8 exactly.
-__device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
-  uint32_t d;
-  asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
-  return d;
-}
-__device__ __forceinline__ void sc_fp4(uint32_t two, uint32_t& lo, uint32_t& hi) {
-  const uint32_t bits = (__byte_perm(two, 0, 0x4140) << 4) + 0x77007700u;
-  lo = __byte_perm(bits, 0, 0x1010);
-  hi = __byte_perm(bits, 0, 0x3232);
-}
-__device__ __forceinline__ void dq_fp4x8(uint32_t q, uint32_t sc, uint32_t (&a)[4]) {
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const uint32_t w = q << (4 * j);
-    a[j] = hmul2((w & 0x80008000u) | ((w & 0x70007000u) >> 6), sc);  // fp4·2^-126 × s·2^118
-  }
-}
+// NVFP4: the W4A16 dequant of the expert GEMM library (kernels/expert/fmt_nvfp4.cuh): e4m3 scales of rows r / r+8
+// → bf16x2 broadcasts of s·2^118 (sc_fp4); 8 e2m1 codes in nibble order [k6,k4,k2,k0,k7,k5,k3,k1] → bf16x2 (k0,k1)
+// (k2,k3) (k4,k5) (k6,k7) = fp4·s·2^-8 exactly (dq_fp4, one scale for the 8).
+using expert::nvfp4::dq_fp4;
+using expert::nvfp4::hmul2;
+using expert::nvfp4::sc_fp4;
 
 // 4 e4m3 bytes (byte 0 = lowest k) · 2^(s−127) → bf16x2 (k0,k1) and (k2,k3); exact.
 __device__ __forceinline__ void dq4(uint32_t u, float sc, uint32_t& lo, uint32_t& hi) {
@@ -130,7 +119,15 @@ __device__ __forceinline__ void dq4(uint32_t u, float sc, uint32_t& lo, uint32_t
   hi = *reinterpret_cast<const uint32_t*>(&b1);
 }
 
-template <int FMT, int NT, bool F32, class C, int CK>
+// PDL = 1 (P061 lin_pdl, M ≤ 32): launched as a programmatic dependent — the first ST − 1 stages' weights (and scales)
+// are requested before griddepcontrol.wait, the activation after it (plain loads into the same stage slots, so the
+// cp.async groups stay one per stage); right after the wait each warp also prefetches its tile's next ST − 1 chunks into
+// L2, so DRAM keeps streaming while the first stages are consumed.
+// PDL = 2 (P773 lin_pdl_async, M ≤ 64): the first ST − 1 stages' weights before griddepcontrol.launch_dependents and
+// the wait, the activation after them by cp.async, every stage's activation its own commit group (the first one also
+// holds all those weights), so each stage's data still lands before its iteration's cp_wait.
+// Either: the same shared-memory contents, the same MMAs — same bits.
+template <int FMT, int NT, bool F32, class C, int CK, int PDL = 0>
 __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
   constexpr int TB = Fmt<FMT>::TB;
   extern __shared__ __align__(16) uint8_t sm[];
@@ -138,7 +135,7 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
   const int S = gridDim.y, kb0 = blockIdx.y * a.kb_split, nch = a.kb_split / CK;
   const size_t tile0 = size_t(blockIdx.x) * kWarps;
 
-  auto load_w = [&](int c, int buf) {  // the stage's weights and scales
+  auto load_w = [&](int c, int buf) {
     uint8_t* st = sm + buf * C::STAGE;
     const int kb = kb0 + c * CK;
 #pragma unroll
@@ -150,19 +147,24 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
       cp16(st + C::WST + tid * 16, a.s + ((tile0 + tl) * a.KB + kb + rm / PB) * Fmt<FMT>::SB + (rm % PB) * 16);
     }
   };
-  auto load_x = [&](int c, int buf) {  // the stage's activation pieces
+  // activation pieces of a stage: cp.async (zero-filled past M), or (SYNC) plain loads / stores of the same bytes
+  auto load_x = [&](int c, int buf, auto sync) {
     uint8_t* st = sm + buf * C::STAGE;
     const int kb = kb0 + c * CK;
 #pragma unroll
     for (int p = tid; p < NT * CK * 32; p += kThreads) {  // piece p = (kbl·NT + nt)·32 + lane'
       const int ln = p & 31, nt = (p >> 5) % NT, kbl = (p >> 5) / NT, m = nt * 8 + (ln >> 2);
       const bf16* src = a.x + size_t(min(m, a.M - 1)) * a.K + (kb + kbl) * 32 + (ln & 3) * 8;
-      cp16z(st + C::WST + C::SST + p * 16, src, m < a.M);
+      if constexpr (decltype(sync)::value)
+        *reinterpret_cast<uint4*>(st + C::WST + C::SST + p * 16) =
+            m < a.M ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
+      else
+        cp16z(st + C::WST + C::SST + p * 16, src, m < a.M);
     }
   };
   auto load = [&](int c, int buf) {
     load_w(c, buf);
-    load_x(c, buf);
+    load_x(c, buf, std::false_type{});
   };
 
   float acc[NT][4];
@@ -177,10 +179,7 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
     ex.init(a.xo, a.xe, T, kb0, lane);
   }
 
-  if (a.pdl) {
-    // P380: the first stages' weights before griddepcontrol.wait (they do not depend on the predecessors), the
-    // activations after it; the first commit group holds those weights and stage 0's activations, so every stage's
-    // data still lands before the cp_wait of its iteration — the same smem contents, the same bits
+  if constexpr (PDL == 2) {  // P773
 #pragma unroll
     for (int i = 0; i < C::ST - 1; i++)
       if (i < nch) load_w(i, i);
@@ -188,9 +187,25 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
     asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #pragma unroll
     for (int i = 0; i < C::ST - 1; i++) {
-      if (i < nch) load_x(i, i);
+      if (i < nch) load_x(i, i, std::false_type{});
       cp_commit();
     }
+  } else if constexpr (PDL == 1) {  // P061
+#pragma unroll
+    for (int i = 0; i < C::ST - 1; i++) {
+      if (i < nch) load_w(i, i);
+      cp_commit();
+    }
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;\n" :::);
+    if (lane == 0 && nch > C::ST - 1) {  // this warp's tile, chunks ST − 1 … 2(ST − 1) − 1 of the split
+      const int c0 = C::ST - 1, nc = min(nch - c0, C::ST - 1);
+      const uint8_t* p = a.w + ((tile0 + warp) * a.KB + kb0 + c0 * CK) * TB;
+      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(p), "r"(uint32_t(nc * CK * TB)) : "memory");
+    }
+#pragma unroll
+    for (int i = 0; i < C::ST - 1; i++)
+      if (i < nch) load_x(i, i, std::true_type{});
   } else {
 #pragma unroll
     for (int i = 0; i < C::ST - 1; i++) {
@@ -222,8 +237,8 @@ __global__ void __launch_bounds__(kThreads) lin_kernel(Args a) {
         const uint32_t sv = *reinterpret_cast<const uint16_t*>(st + C::WST + (warp * CK + kbl) * 32 + (t >> 1) * 16 + 2 * g);
         uint32_t lo, hi, ag[4], ah[4];
         sc_fp4(sv, lo, hi);
-        dq_fp4x8(w.x, lo, ag);
-        dq_fp4x8(w.y, hi, ah);
+        dq_fp4(w.x, lo, lo, ag);
+        dq_fp4(w.y, hi, hi, ah);
         A0[0] = ag[0], A0[1] = ah[0], A0[2] = ag[1], A0[3] = ah[1];
         A1[0] = ag[2], A1[1] = ah[2], A1[2] = ag[3], A1[3] = ah[3];
       } else if constexpr (FMT == kPack12) {  // the bf16 branch's u (row g) = w[0..3], v (row g+8) = w[4..7], exactly
@@ -293,8 +308,7 @@ template <int FMT, int NT, bool F32, int CK, int BUDGET>
 void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   using C = Cfg<FMT, NT, CK, BUDGET>;
   const uint8_t* w = FMT == kPack12 ? L.pk : static_cast<const uint8_t*>(L.w);
-  const bool pdl = p380::on(M);  // P380: a programmatic dependent, weights requested before the wait
-  Args a{w, L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / L.split, L.gs, L.pk_base, L.pk_xo, L.pk_x, pdl ? 1 : 0};
+  Args a{w, L.s, x, y, M, L.n, L.k, L.k / 32, L.k / 32 / L.split, L.gs, L.pk_base, L.pk_xo, L.pk_x};
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(L.npad / kRows, L.split);
   cfg.blockDim = dim3(kThreads);
@@ -307,6 +321,9 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
     at[na].val.clusterDim.x = 1, at[na].val.clusterDim.y = L.split, at[na].val.clusterDim.z = 1;
     na++;
   }
+  // a programmatic dependent — the weight stream starts under the previous kernel: P773 lin_pdl_async (M ≤ 64, its
+  // order), else P061 lin_pdl (M ≤ 32)
+  const int pdl = patch::on(patch::lin_pdl_async) ? 2 : NT <= 4 && patch::on(patch::lin_pdl) ? 1 : 0;
   if (pdl) {
     at[na].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[na].val.programmaticStreamSerializationAllowed = 1;
@@ -314,11 +331,23 @@ void launch(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
   }
   cfg.attrs = at;
   cfg.numAttrs = na;
+  if (pdl == 2) {
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, F32, C, CK, 2>, a));
+    return;
+  }
+  if constexpr (NT <= 4)
+    if (pdl == 1) {
+      CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, F32, C, CK, 1>, a));
+      return;
+    }
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, lin_kernel<FMT, NT, F32, C, CK>, a));
 }
 
 #include "kernels/linear/linear_prefill.cuh"  // large-M path (big::forward)
 #include "kernels/linear/p004_gemm_tune.cuh"  // P004 gemm_tune: faster large-M path (p004::forward, same bits)
+#include "kernels/linear/p098_lin12_prefill.cuh"  // P098 lin12_prefill: large-M path over the 12-bit copy (same bits)
+#include "kernels/linear/p114_lin_pair.cuh"  // P114 lin_pair / P115 lin_small / P772 lin_small64: small decode grids (same bits)
+#include "kernels/linear/p670_lin_parts.cuh"  // P670 lin_split_pf: large-M K-split shapes / same-input parts (same bits)
 
 // Scheduling per M (measured on GB10): 48 KB per CTA (2 per SM) by default; for M > 16 with 97–144 CTAs, half-size
 // chunks in 32 KB so 3 CTAs fit per SM and the grid is resident in one wave (qkvz, qkv at M = 64: +7–18 %).
@@ -342,6 +371,11 @@ template <int FMT, int NT, bool F32, int CK, int BUDGET>
 void set_smem() {
   using C = Cfg<FMT, NT, CK, BUDGET>;
   CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
+  if constexpr (NT <= 4)  // P061
+    CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    C::SMEM));
+  CUDA_CHECK(cudaFuncSetAttribute(lin_kernel<FMT, NT, F32, C, CK, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  C::SMEM));  // P773
 }
 template <int FMT, bool F32, int... I>
 void set_smem_fmt(std::integer_sequence<int, I...>) {
@@ -362,6 +396,9 @@ void init_kernels() {
     set_smem_fmt<kPack12, false>(nts), set_smem_fmt<kPack12, true>(nts);
     big::init();
     p004::init();
+    p098::init();
+    p114::init();
+    p670::init();
     return true;
   }();
   (void)done;
@@ -389,7 +426,33 @@ void forward(const Lin& L, const bf16* x, void* y, int M, cudaStream_t s) {
     if (M > kDecodeRows) qlog::fail("linear", "NVFP4 weights need M ≤ %d (M %d)", kDecodeRows, M);
     return dispatch<WMat::NVFP4, F32>(L, x, y, M, s);
   }
-  if (M <= kDecodeRows && L.pk && patch::on(patch::lin_pack12)) return dispatch<kPack12, F32>(L, x, y, M, s);  // P013
+  if (M <= p114::max_rows() && patch::on(patch::lin_small)) {  // P115 (P772: ≤ 64 rows): one-warp CTAs (same bits)
+    const Lin* Ls[1] = {&L};
+    void* ys[1] = {y};
+    if (p114::takes(Ls, 1, M) && p114::warps_of(Ls, 1, M) < 4) return p114::forward_parts<F32>(Ls, ys, 1, x, M, s);
+  }
+  const bool only12 = L.pk && !L.w;  // P771 / P098: no bf16 copy — every M reads the 12-bit one
+  if (M <= kDecodeRows && L.pk && (only12 || patch::on(patch::lin_pack12)))
+    return dispatch<kPack12, F32>(L, x, y, M, s);  // P013
+  if (M > kDecodeRows && p098::takes<F32>(L) && (only12 || (patch::on(patch::lin12_prefill) && !L.dec12)) &&
+      (M > 2 * kDecodeRows || p098::ctas(L, M) >= 48)) {  // P098 (same bits as the bf16 paths below)
+    p098::forward<F32>(L, x, y, M, s);
+    return;
+  }
+  if (!F32 && M > kDecodeRows && L.split > 1 && !big::supports(L) && patch::on(patch::lin_split_pf)) {  // P670
+    const Lin* Ls[1] = {&L};
+    if (p670::takes(Ls, 1, M)) {
+      bf16* ys[1] = {static_cast<bf16*>(y)};
+      const int ld[1] = {L.n};
+      return p670::forward(Ls, 1, x, ys, ld, M, s);
+    }
+  }
+  if (M > kDecodeRows && only12) {  // 65..128 rows on a sparse grid, or bf16 outputs of a K-split shape: 64-row passes
+    const size_t es = F32 ? 4 : 2;
+    for (int m0 = 0; m0 < M; m0 += kDecodeRows)
+      forward<F32>(L, x + size_t(m0) * L.k, static_cast<uint8_t*>(y) + size_t(m0) * L.n * es, std::min(kDecodeRows, M - m0), s);
+    return;
+  }
   if (M > kDecodeRows && p004::takes(L, M) && patch::on(patch::gemm_tune)) {  // P004 (same bits as the paths below)
     if (L.fmt == WMat::MXFP8) p004::forward<WMat::MXFP8, F32>(L, x, y, M, s);
     else p004::forward<WMat::BF16, F32>(L, x, y, M, s);
@@ -423,8 +486,9 @@ int pick_split(int fmt, int npad, int k) {
 
 }  // namespace
 
-Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int split, bool pack12) {
+Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int split, int pack12) {
   if (fmt != WMat::MXFP8 && fmt != WMat::BF16) qlog::fail("linear", "format %d not supported", fmt);
+  if (pack12 && fmt != WMat::BF16) qlog::fail("linear", "pack12 is bf16 only (format %d)", fmt);
   if (n <= 0 || k <= 0 || k % (32 * chunk_blocks(fmt)))
     qlog::fail("linear", "shape %d×%d not supported (K must be a multiple of %d)", n, k, 32 * chunk_blocks(fmt));
   init_kernels();
@@ -433,6 +497,10 @@ Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int spli
   const int KB = k / 32, tiles = L.npad / 16, chunks = KB / chunk_blocks(fmt);
   L.split = split > 0 ? split : pick_split(fmt, L.npad, k);
   if (L.split > kMaxSplit || chunks % L.split) qlog::fail("linear", "split %d not possible (chunks %d)", L.split, chunks);
+  if (pack12 == kPack12Only) {  // P771 / P098: the 12-bit copy alone (the bf16 kernel layout is never uploaded)
+    p013::build(L, reinterpret_cast<const uint16_t*>(w));
+    return L;
+  }
   const size_t es = fmt == WMat::MXFP8 ? 1 : 2;
   std::vector<uint8_t> pw(size_t(L.npad) * k * es), ps(fmt == WMat::MXFP8 ? size_t(L.npad) * KB : 0);
   // MXFP8 (tile T, block kb): 512 B, lane (g,t) → [row 16T+g, k 32kb+8t..+7 | row 16T+g+8, same k].
@@ -462,10 +530,7 @@ Lin lin_make(int fmt, int n, int k, const uint8_t* w, const uint8_t* s, int spli
     CUDA_CHECK(cudaMalloc(&L.s, ps.size()));
     CUDA_CHECK(cudaMemcpy(L.s, ps.data(), ps.size(), cudaMemcpyHostToDevice));
   }
-  if (pack12) {  // P013: 12-bit copy for the decode kernel (built whatever the switch; bf16 copy kept)
-    if (fmt != WMat::BF16) qlog::fail("linear", "pack12 is bf16 only (format %d)", fmt);
-    p013::build(L, reinterpret_cast<const uint16_t*>(w));
-  }
+  if (pack12) p013::build(L, reinterpret_cast<const uint16_t*>(w));  // P013: 12-bit copy too (built whatever the switch)
   return L;
 }
 
@@ -476,7 +541,7 @@ void lin_pack12_unpack(const Lin& L, bf16* out, cudaStream_t s) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-Lin lin_upload(const Weights& W, const std::vector<std::string>& names, bool pack12) {
+Lin lin_upload(const Weights& W, const std::vector<std::string>& names, int pack12) {
   if (names.empty()) qlog::fail("linear", "tensor list is empty");
   std::vector<uint8_t> wb, sb;
   int fmt = -1, n = 0, k = -1;
@@ -571,6 +636,34 @@ void lin_free(Lin& L) {
 
 void lin_forward(const Lin& L, const bf16* x, bf16* y, int M, cudaStream_t s) { forward<false>(L, x, y, M, s); }
 void lin_forward_f32(const Lin& L, const bf16* x, float* y, int M, cudaStream_t s) { forward<true>(L, x, y, M, s); }
+void lin_forward_f32_pair(const Lin& A, const Lin& B, const bf16* x, float* ya, float* yb, int M, cudaStream_t s) {
+  const Lin* Ls[2] = {&A, &B};
+  if (patch::on(patch::lin_pair) && p114::takes(Ls, 2, M)) {  // P114: one launch (P115: one-warp CTAs)
+    void* ys[2] = {ya, yb};
+    return p114::forward_parts<true>(Ls, ys, 2, x, M, s);
+  }
+  forward<true>(A, x, ya, M, s);
+  forward<true>(B, x, yb, M, s);
+}
+void lin_forward_parts(const Lin* const* Ls, const bf16* const* xs, bf16* const* ys, int n, int M, cudaStream_t s) {
+  if (n < 1 || n > p670::kParts) qlog::fail("linear", "%d parts (1 … %d)", n, p670::kParts);
+  if (M <= 0) return;
+  bool same = true;
+  for (int i = 1; i < n; i++) same &= xs[i] == xs[0];
+  if (n > 1 && patch::on(patch::lin_parts) && p114::takes_parts(Ls, n, M)) {  // P671: one decode launch
+    void* yv[p670::kParts];
+    for (int i = 0; i < n; i++) yv[i] = ys[i];
+    return p114::forward_parts_x<false>(Ls, yv, nullptr, xs, n, M, s);
+  }
+  if (same && n > 1 && patch::on(patch::lin_split_pf) && p670::takes(Ls, n, M)) {  // P670: one prefill launch
+    int ld[p670::kParts];
+    for (int i = 0; i < n; i++) ld[i] = Ls[i]->n;
+    return p670::forward(Ls, n, xs[0], ys, ld, M, s);
+  }
+  for (int i = 0; i < n; i++) forward<false>(*Ls[i], xs[i], ys[i], M, s);
+}
 void lin_p004_tile(int t) { p004::g_force = t; }
+void lin_p098_tile(int t) { p098::g_force = t; }
+void lin_p114_warps(int w) { p114::g_warps = w; }
 
-}  // namespace q38
+}  // namespace PLUS_NS

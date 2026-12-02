@@ -1,5 +1,6 @@
-// model_impl.h — Engine internals shared by model.cc (target step) and mtp.cc (MTP draft head). Not a public header.
+// model_impl.h — Engine internals shared by model.cc (target step, op table) and mtp.cc (MTP drafter). Not a public header.
 #pragma once
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -10,72 +11,58 @@ namespace q38 {
 
 inline constexpr int kEos = 248044;
 inline const std::string kP = "model.language_model.";
-// prefix checkpoint layout: per GDN layer S (fp32 [24,128,128]) then conv (bf16 [3,5120]), then the PLE window
-inline constexpr int kGdnLayers = 36;  // every 4th of the 48 layers is QSA
-inline constexpr size_t kSnapS = sizeof(float) * 24 * 128 * 128, kSnapConv = sizeof(bf16) * 3 * 5120,
-                        kSnapPle = sizeof(bf16) * 9 * 10240;
-inline constexpr size_t kCkptGdn = kGdnLayers * (kSnapS + kSnapConv), kCkptBytes = kCkptGdn + kSnapPle;
+inline constexpr int kGdnLayers = 36, kQsaLayers = 12;  // every 4th of the 48 layers is QSA
+inline constexpr int kX = kStreams * kHidden;           // multi-stream row (10,240)
+inline constexpr int kCall = 8192;                      // rows a kernel call (workspaces; linear.h kMaxRows)
+inline constexpr int kGraphRows = 128;                  // decode-path steps / passes (P201's graphs)
+inline constexpr size_t kGdnSB = sizeof(float) * 24 * 128 * 128, kGdnConvB = sizeof(bf16) * 3 * 5120;  // a rank's GDN state
+inline constexpr size_t kPleRow = sizeof(bf16) * kX;    // one PLE conv-window row
+inline constexpr int kPleWin = 9;                       // rows of the PLE window
 
 struct Engine::Layer {
   bool qsa = false;
+  int gi = -1, qi = -1;  // its GDN / QSA index
   HcW ahc, mhc;
   GdnW gdn;
   QsaW q;
   MoeW* moe = nullptr;
-  GdnState* d_gst = nullptr;   // [slots] device structs
-  QsaCache* d_qc = nullptr;    // [slots]
-  GdnState** d_gp = nullptr;   // [max B] per-step pointers
-  QsaCache** d_qp = nullptr;
-  GdnRec* d_rec = nullptr;     // [2·slots] verify-step records (MTP): record (slot s, parity q) at d_rec + 2s + q
-  GdnRec** d_rp = nullptr;     // [max B] records the verify writes
-  GdnRec** d_pp = nullptr;     // [max B] P2504: pending records the verify applies first
 };
 
-struct Engine::Slot {
-  std::vector<GdnState> g;  // per GDN layer (host copies of device pointers)
-  std::vector<QsaCache> q;  // per QSA layer
-  bf16* ple_conv = nullptr; // [9, 10240]
-  QsaCache mq;              // MTP layer's QSA cache (if the head is loaded)
-  void* gdn_rec = nullptr;  // verify records of the 36 GDN layers, two parities (gdn_rec_bytes() each)
-  int gdn_pn = 0;           // P2504: kept rows of the last verify not yet applied to the GDN state (0 = none)
-  int gdn_par = 0;          // P2504: parity of the record holding them
-  bf16* ple_snap = nullptr; // [9, 10240] PLE conv state before the last verify step
-  bf16* ple_rec = nullptr;  // [16, 10240] PLE conv inputs of the last verify step's rows
-  float* dq = nullptr;      // [15, vocab] logits the pending drafts were sampled from (q of the accept test); P019:
-                            // row i holds only this rank's half (first 124160 floats)
-  SparseCand* dqc = nullptr;  // [15][2][kSparseRec] P019: the pending drafts' candidate records (rank 0, rank 1)
-  PenSeen pen{};            // penalties' seen tokens (allocated by the first pen_begin)
-};
-
-// MTP draft head weights (mtp.cc). Projections are bf16 in the checkpoint (not MXFP8 as in the decoder layers).
+// MTP draft head (mtp.cc). Projections are bf16 in the checkpoint (not MXFP8 as in the decoder layers).
 struct Engine::Mtp {
-  Lin fc_e, fc_h;                          // fc_embedding / fc_hidden [2560, 2560], replicated: full outputs, no gather
+  Lin fc_e, fc_h;                               // fc_embedding / fc_hidden [2560, 2560], replicated
   const bf16 *nw_e = nullptr, *nw_h = nullptr;  // pre_fc_norm_embedding [2560] / pre_fc_norm_hidden [10240]
   HcW ahc, mhc, mixer;
-  QsaW q;                                  // q.qkv = q ‖ k ‖ v ‖ indexer, q.o (bf16, TP split as the decoder)
-  MoeW* moe = nullptr;                     // routed experts only (zero shared term)
-  Lin sh_gu, sh_dn;                        // bf16 shared expert: gate ‖ up (col split), down (row split)
-  const bf16* sh_g = nullptr;              // shared_expert_gate [2560]
-  QsaCache* d_qc = nullptr;                // [slots]
-  QsaCache** d_qp = nullptr;               // [max B]
-  Lin lm_q;                                // P801: NVFP4 / MXFP8 copy of this rank's lm_head half, draft passes only
-};
-
-// a flag set for a scope, restored when it ends (exceptions included)
-struct FlagScope {
-  bool& f;
-  bool was;
-  FlagScope(bool& x, bool v) : f(x), was(x) { x = v; }
-  ~FlagScope() { f = was; }
+  QsaW q;                                       // q.qkv = q ‖ k ‖ v ‖ indexer, q.o (bf16, TP split as the decoder)
+  MoeW* moe = nullptr;                          // routed experts only (zero shared term)
+  Lin sh_gu, sh_dn;                             // bf16 shared expert: gate ‖ up (col split), down (row split)
+  const bf16* sh_g = nullptr;                   // shared_expert_gate [2560]
+  Lin lm_q;                                     // P801: NVFP4 / MXFP8 copy of this rank's lm_head half (draft passes)
+  bf16 *Xa = nullptr, *Xb = nullptr;            // gathered / normed hidden rows, the head's state [max_rows][10240]
+  GraphCache graphs;
+  StepInputs si;  // decode-size pass inputs and the draw keys first (one pinned copy), then ids / drafts, then prefill-size
+  int *pos = nullptr, *src = nullptr, *rp = nullptr, *seq = nullptr;   // ≤ kGraphRows rows
+  int *src2 = nullptr, *pos2 = nullptr, *seq3 = nullptr, *rp2 = nullptr;  // P3002: the last rows'
+  QsaCache** qp = nullptr;
+  float *temp = nullptr, *topp = nullptr, *minp = nullptr;
+  int* topk = nullptr;
+  uint64_t *seed = nullptr, *ctr = nullptr;  // ctr [kGdnRecRows][slots]: the chain's draws
+  int *ids = nullptr, *drafts = nullptr;     // [max_rows] · [slots][kGdnRecRows]
+  int *posL = nullptr, *srcL = nullptr, *rpL = nullptr;  // > kGraphRows rows
+  std::vector<int> last;  // after a pass: the row of Xb holding each sequence's next hidden (P3002)
+  // the draw keys of the current draft call (sent with every pass of its chain: a pinned copy rewrites the block)
+  std::vector<float> h_temp, h_topp, h_minp;
+  std::vector<int> h_topk;
+  std::vector<uint64_t> h_seed, h_ctr;
 };
 
 // zeroed device array. The memset runs on the legacy stream, which does not order with the engine's non-blocking
-// streams: wait for it, so work issued later on s_ / cs_ never races the zeroing.
+// streams: wait for it, so work issued later on the engine stream never races the zeroing.
 template <class T>
 T* dalloc(size_t n) {
   T* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, n * sizeof(T)));
-  CUDA_CHECK(cudaMemset(p, 0, n * sizeof(T)));
+  CUDA_CHECK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
+  CUDA_CHECK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
   CUDA_CHECK(cudaStreamSynchronize(nullptr));
   return p;
 }

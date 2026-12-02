@@ -16,8 +16,9 @@ struct Jobs {
 };
 
 // block (x, y): a grid-stride slice of job y, in the widest unit the job's addresses and size allow
-__global__ void __launch_bounds__(kT) k_copy_jobs(Jobs a, int pdl) {
-  if (pdl) p380::enter();
+template <bool PDL = false>
+__global__ void __launch_bounds__(kT) k_copy_jobs(Jobs a) {
+  if constexpr (PDL) p380::enter();
   if (int(blockIdx.y) >= a.n) return;
   const CopyJob c = a.j[blockIdx.y];
   const size_t t = size_t(blockIdx.x) * kT + threadIdx.x, st = size_t(gridDim.x) * kT;
@@ -46,7 +47,8 @@ void copy_jobs(const std::vector<CopyJob>& jobs, cudaStream_t s, bool pdl) {
     size_t mx = 0;
     for (int k = 0; k < a.n; k++) a.j[k] = jobs[o + k], mx = std::max(mx, jobs[o + k].bytes);
     const int gx = int(std::min<size_t>(64, std::max<size_t>(1, (mx + kT * 16 - 1) / (kT * 16))));
-    p380::launch(pdl, k_copy_jobs, dim3(gx, a.n), dim3(kT), 0, s, a, int(pdl));
+    if (pdl) p380::launch(k_copy_jobs<true>, dim3(gx, a.n), dim3(kT), 0, s, a);
+    else k_copy_jobs<<<dim3(gx, a.n), kT, 0, s>>>(a);
   }
 }
 

@@ -16,49 +16,18 @@ stem = "qwen38"                     # 0.1.7's public stem (owned_by qwen38-engin
 common = ""
 # model files that replace a common file of the same path (each with its reason). The server, its checks, the dev tools
 # and patch_check are common since the unification's Qwen move (12-02: the model's part in server/model.py,
-# chat_model.py + qwen_chat.py, media.py, serve.model.toml); core/common.h → model/consts.h, core/kv_pool common. Left:
-# this engine's own transport, weight loader and linear, which its model code calls directly (moving them changes model
-# code, its PDL order and its speed — each needs the golden and step_prof, not a move)
+# chat_model.py + qwen_chat.py, media.py, serve.model.toml); core/common.h → model/consts.h, core/kv_pool common;
+# since update #4 (12-02) also core/weights (seg / csf:<rule>), linear + the P380 PDL rule (P773) and the transport.
 overrides = [
-  "engine/src/core/comm.cc",        # Qwen's NCCL bootstrap and collectives (its RdmaAR owned by model.h; no Transport)
-  "engine/src/core/comm.h",
-  "engine/src/core/weights.cc",     # seg / csf / own placement rules (CSF expert scales decoded at load) — not in base's
-  "engine/src/core/weights.h",
-  "engine/src/kernels/comm/rdma_ar.cu",  # RdmaAR owned by the model (model.h), older than base's (no Transport)
-  "engine/src/kernels/comm/rdma_ar.h",
-  "engine/src/kernels/linear/linear.cu", # the oldest linear: its PDL is P380 dec_pdl (weights before the wait), base's
-  "engine/src/kernels/linear/linear.h",  # is P061 lin_pdl (another order + L2 prefetch); no P098 / P114 / P115 / P670
-  "engine/src/kernels/misc/p380_pdl.cuh",       # Qwen's own P380 PDL rule (its kernels and linear call p380::on)
 ]
-# common files this engine's repo does not have (tools/export.sh leaves them out): base's frame (program, cache, spec,
-# stage, step, lanes, misc) would be compiled into this engine by its source globs, the rest is unused by its server and
-# tools; the tests of the kernel libraries it does not build (gemm, moe_common, latent, idxsel, mhc — their headers
-# stay, except idxsel's: it does not compile here)
+# common files this engine's repo does not have (tools/export.sh leaves them out): the tests of the kernel libraries
+# it does not build (gemm, moe_common, latent, idxsel, mhc — their headers stay, except idxsel's: it does not compile
+# here); the expert library's EXL3 policy (no EXL3 weights here). The frame (core program / cache / spec / stage / step
+# / lanes, kernels/misc) is this engine's since update #4.
 omit = [
-  "docs/frame.md",
-  "docs/ladder.md",
-  "docs/new-engine.md",
-  "engine/src/core/cache.cc",
-  "engine/src/core/cache.h",
-  "engine/src/core/lanes.cc",
-  "engine/src/core/lanes.h",
-  "engine/src/core/program.cc",
-  "engine/src/core/program.h",
-  "engine/src/core/spec.cc",
-  "engine/src/core/spec.h",
-  "engine/src/core/stage.cc",
-  "engine/src/core/stage.h",
-  "engine/src/core/step.cc",
-  "engine/src/core/step.h",
+  "engine/src/kernels/expert/fmt_exl3.cuh",
   "engine/src/kernels/idxsel/idxsel.cuh",
   "engine/src/kernels/idxsel/idxsel.h",
-  "engine/src/kernels/linear/p098_lin12_prefill.cuh",
-  "engine/src/kernels/linear/p114_lin_pair.cuh",
-  "engine/src/kernels/linear/p670_lin_parts.cuh",
-  "engine/src/kernels/misc/misc.cu",
-  "engine/src/kernels/misc/misc.h",
-  "engine/src/kernels/misc/p350_l2pf.cuh",
-  "engine/tests/bind/frame.cpp",
   "engine/tests/bind/gemmlib.cpp",
   "engine/tests/bind/gemmlib_inst.cu",
   "engine/tests/bind/idxsel.cpp",
@@ -66,20 +35,9 @@ omit = [
   "engine/tests/bind/latent.cpp",
   "engine/tests/bind/mhclib.cpp",
   "engine/tests/bind/mhclib_k.cu",
-  "engine/tests/conc_prof.py",
-  "engine/tests/fake_engine.py",
-  "engine/tests/mem_report.py",
-  "engine/tests/step_prof.py",
-  "engine/tests/test_frame.py",
   "engine/tests/test_gemmlib.py",
   "engine/tests/test_idxsel.py",
   "engine/tests/test_latent.py",
   "engine/tests/test_mhc.py",
   "engine/tests/test_moe_common.py",
-  "server/test_sched.py",
-  "tools/agent.sh",
-  "tools/build.sh",
-  "tools/floor.py",
-  "tools/floor_model.example.py",
-  "tools/watch.sh",
 ]

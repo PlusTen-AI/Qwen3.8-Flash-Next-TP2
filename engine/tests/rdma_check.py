@@ -1,5 +1,5 @@
 """P001 rdma_ar check — run: tools/tp2.sh rdma python3 engine/tests/rdma_check.py
-RdmaAR (engine/src/kernels/comm/rdma_ar.cu) next to NCCL on C (rank 0) and D (rank 1):
+RdmaAR (the common engine/src/kernels/comm/rdma_ar.cu, through core/comm's Comm) next to NCCL on C (rank 0) and D (rank 1):
   1. bitwise vs NCCL and vs bf16(float(a)+float(b)) on random data, [M, 2560] for M in 1 4 16 64 2048 8192 (+ odd/misaligned)
   2. latency eager / CUDA graph (best · median µs per call, back-to-back), bandwidth at 8192 rows
   3. overlap: a compute-bound bf16 GEMM on another stream — its slowdown while all-reduces run (RdmaAR vs NCCL)
@@ -36,8 +36,8 @@ H, ROWS = 2560, (1, 4, 16, 64, 2048, 8192)
 R0 = a.rank == 0
 I16 = torch.int16
 
-m = ext.load("rdma", ["src/core/comm.cc", "src/kernels/comm/rdma_ar.cu"], log=f"{OUT}/build{a.rank}.log",
-             ldflags=["-lnccl", "-libverbs"])
+m = ext.load("rdma", ["src/core/comm.cc", "src/kernels/comm/rdma_ar.cu", "src/model/patches.cc"],
+             log=f"{OUT}/build{a.rank}.log", ldflags=["-lnccl", "-libverbs"])
 m.init(a.rank, os.environ["Q38_HEAD_IP"], 29641, 8192 * H, a.prio)
 res = {"rails": m.rails(), "ar_stream_high_priority": a.prio}
 
