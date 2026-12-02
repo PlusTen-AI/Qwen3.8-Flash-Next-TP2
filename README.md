@@ -45,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
@@ -148,7 +148,7 @@ reused):
   reference's ([server/check_chat.py](server/check_chat.py)).
 - **Every speed patch, on against off, bitwise** ([engine/tests/patch_check.py](engine/tests/patch_check.py)): logits
   of prefill and decode steps.
-- **1.0.0 against 0.1.7** (the engine's golden stages, recorded from 0.1.7): the same bits in all 15 — long prefill
+- **1.1.0 against 0.1.7** (the engine's golden stages, recorded from 0.1.7): the same bits in all 15 — long prefill
   chunks, decode, multi-row steps, MTP and copy rounds, sampled and batched tokens.
 - **Speculative decoding is plain decoding** ([engine/tests/spec_check.py](engine/tests/spec_check.py)): greedy MTP
   rounds give plain greedy's tokens with the fp32 logits rows bitwise; a seed gives the same tokens alone and in a
@@ -405,17 +405,19 @@ name both, a picture sent again to be reused from the cache and another picture 
 
 [engine/src/model/patches.def](engine/src/model/patches.def) lists 27 numbered patches, one line each, all on by
 default (125 is the server's KV pool switch). The base implementation always stays; a patch adds a variant and has an
-off switch. A patch that changes arithmetic must be bitwise equal to the base (patch_check); the MTP ones (6, 16)
-change only the drafts or how many are kept, never the output distribution.
+off switch. A patch that changes arithmetic must be bitwise equal to the base (patch_check); the MTP ones (801, 16)
+change only the drafts or how many are kept, never the output distribution. Numbers are one list across the plus
+engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s); each renumbered line of
+patches.def ends with its earlier number (was P…), and P2606 `route_cta48` still takes its earlier name `route_fast`.
 
 | Patches | What they do |
 | --- | --- |
-| 1, 2, 8 | Every bf16 all-reduce over two-rail RDMA; in prefill, all-reduces hidden under the other half's compute |
-| 3–5, 9, 10, 24 | Prefill: HC combine fused into the down pass, faster large GEMM tiles, a shorter GDN recurrence path, the QSA indexer's exact top-512 without a full score buffer (at long context each rank selects half the rows), faster MoE down stores |
-| 6, 16, 20, 23 | MTP: drafts read a quantized copy of lm_head, block verification, the GDN commit inside the next verify step, head passes on the last row only |
-| 11 | The prompt's last token rides in its last prefill chunk (the snapshot is taken inside the step) |
-| 12–14, 17 | Decode: lossless 12-bit copies of bf16 weights (HC, linears, router) and a 4-bit copy of the experts' scales |
-| 15, 21, 22 | Decode: HC reads its weights while the all-reduce before it finishes, QSA attention and merge in one kernel at long context, a faster router |
+| 1, 75, 260 | Every bf16 all-reduce over two-rail RDMA; in prefill, all-reduces hidden under the other half's compute |
+| 4, 2119, 2120, 2414, 2503, 2714 | Prefill: HC combine fused into the down pass, faster large GEMM tiles, a shorter GDN recurrence path, the QSA indexer's exact top-512 without a full score buffer (at long context each rank selects half the rows), faster MoE down stores |
+| 16, 801, 2504, 3002 | MTP: drafts read a quantized copy of lm_head, block verification, the GDN commit inside the next verify step, head passes on the last row only |
+| 806 | The prompt's last token rides in its last prefill chunk (the snapshot is taken inside the step) |
+| 13, 1200, 2415, 2605 | Decode: lossless 12-bit copies of bf16 weights (HC, linears, router) and a 4-bit copy of the experts' scales |
+| 2300, 2416, 2606 | Decode: HC reads its weights while the all-reduce before it finishes, QSA attention and merge in one kernel at long context, a faster router |
 | 19 | Sampling from each vocabulary half's top-64 (kernels only; not wired into the engine) |
 | 125 | The KV pool: all requests' caches in one pool of 2 MiB chunks (`patches.kv_pool`, 0.1.7's `server.kv_pool`) |
 | 201, 380, 383 | Decode: the verify step and the MTP head passes from CUDA graphs (host inputs as one copy per array, a round syncs only for the accept and the drafts; the verify graph in two parts so its launch hides under the GPU); the step's remaining plain launches as programmatic dependents |

@@ -19,7 +19,7 @@ struct HcW {
   const void* down = nullptr;    // [320 (+4 inject) , 10240] bf16, kernel layout
   const void* up = nullptr;      // [10240, 320] bf16, kernel layout
   bool inject = true;            // false for the final mixer
-  const void* pk = nullptr;      // P012 hc_pack12: lossless 12-bit copy of down (lora rows) and up for the decode kernels
+  const void* pk = nullptr;      // P2415 hc_pack12: lossless 12-bit copy of down (lora rows) and up for the decode kernels
 };
 HcW hc_upload(const Weights& W, const std::string& prefix, bool inject);  // prefix ".../attn_hyper_connection"
 
@@ -51,7 +51,7 @@ void ple_apply(const PleW* w, bf16* X, const bf16* E, bf16* const* conv_state, c
 
 // ---- test hooks (device buffers of the last call, valid until the next call) --------------------------------------
 const bf16* hc_last_lora();              // [M, 320] lora of the last hc_combine_mix
-// P012: the packed block of a module (device bytes, size) and the packing totals of this process
+// P2415: the packed block of a module (device bytes, size) and the packing totals of this process
 size_t hc_pack_bytes(const HcW& w);
 std::string hc_pack_stats();
 const bf16* ple_last_kv(const PleW* w);  // [M, 12800] key ‖ value projection of the last ple_apply (M ≤ 1024)

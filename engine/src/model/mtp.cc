@@ -83,7 +83,7 @@ void Engine::mtp_upload() {
     }
   for (int s = 0; s < c_.slots; s++) {
     auto& sl = *slots_[s];
-    sl.gdn_rec = dalloc<uint8_t>(2 * rb * ngdn);  // two parities (P020 reads one while writing the other)
+    sl.gdn_rec = dalloc<uint8_t>(2 * rb * ngdn);  // two parities (P2504 reads one while writing the other)
     int j = 0;
     for (auto& l : L_) {
       if (l->qsa) continue;
@@ -130,7 +130,7 @@ void Engine::mtp_upload() {
   Xh_ = dalloc<bf16>(R * 10240);
   d_src_ = dalloc<int>(R);
   in_add(d_src_, std::min<size_t>(kGraphRows, R) * 4);
-  {  // P023 in batch mode: src · pos · seq_start · RoPE rows of the last rows (B ≤ slots)
+  {  // P3002 in batch mode: src · pos · seq_start · RoPE rows of the last rows (B ≤ slots)
     const size_t S = c_.slots;
     int* l = dalloc<int>(9 * S + 1);
     d_src2_ = l, d_pos2_ = l + S, d_seq3_ = l + 2 * S, d_rp2_ = l + 3 * S + 1;
@@ -140,7 +140,7 @@ void Engine::mtp_upload() {
   draft_lm_upload();
 }
 
-// P006: quantized copy of this rank's lm_head half for the draft passes. NVFP4 (default, 179 MB: lin_make_nvfp4) or
+// P801: quantized copy of this rank's lm_head half for the draft passes. NVFP4 (default, 179 MB: lin_make_nvfp4) or
 // with Q38_DRAFT_LM=mxfp8 MXFP8 (328 MB; OCP MX: per row and 32-column block, scale 2^(⌊log2 amax⌋ − 8) as ue8m0,
 // values e4m3 round-to-nearest, saturating). Uploaded with the head whatever the switch, so tests can compare both
 // paths in one process. Only the draft distribution changes: the accept test uses exactly the logits drafts came from.
@@ -195,7 +195,7 @@ const float* Engine::mtp_step(const std::vector<int>& ids, const std::vector<int
   for (int j = 0; j < M; j++)
     if (pos[j] < 0 || pos[j] >= c_.ctx || src[j] < 0 || src[j] >= c_.max_rows)
       qlog::fail("mtp", "row %d: position %d / source row %d out of range", j, pos[j], src[j]);
-  // One kernel call takes ≤ 8192 rows (the target step splits larger prefill chunks into P002 lanes). A longer pass of
+  // One kernel call takes ≤ 8192 rows (the target step splits larger prefill chunks into P260 lanes). A longer pass of
   // one sequence runs as consecutive pieces: a piece's rows attend to the head's cache written by the earlier pieces,
   // the same values as one call (row-wise kernels). Logits of the last piece = the sequence's last row.
   constexpr int kPiece = 8192;
@@ -233,7 +233,7 @@ const float* Engine::mtp_core(const std::vector<int>& pos, const std::vector<int
   for (int b = 0; b < B; b++) qp[b] = m.d_qc + slot[b];
   up(m.d_qp, qp.data(), B * sizeof(void*));
 
-  // P023 mtp_last_rows: when a sequence has several rows (the first draft pass of a round, prefill head passes), only
+  // P3002 mtp_last_rows: when a sequence has several rows (the first draft pass of a round, prefill head passes), only
   // its last row's output is used (logits, the next pass's hidden); the others only have to write the head's caches.
   // All rows run up to the QSA cache writes; then the last rows are gathered into rows 0 … B−1 (scratch in Xa_, free
   // after the hidden branch) and run the rest alone. Every kernel is row-wise, so those rows get the same bits.
@@ -281,7 +281,7 @@ const float* Engine::mtp_core(const std::vector<int>& pos, const std::vector<int
   // the decoder layer (QSA), as in Engine::step with the injection of the token branch = unit weights
   hc_combine_mix(m.ahc, Xb_, bo_, nullptr, u_, inj_a_, M, s_);
   lin_forward(m.q.qkv, u_, t0_, M, s_);
-  if (last_only) {  // P023: every row's cache writes, then the last rows alone
+  if (last_only) {  // P3002: every row's cache writes, then the last rows alone
     qsa_prepare(m.q, t0_, d_pos_, m.d_qp, d_seq_, B, M, s_, rp);
     if (!pre) CUDA_CHECK(cudaMemcpyAsync(d_src_, lrow.data(), B * 4, cudaMemcpyHostToDevice, s_));
     gather_rows(Xb_, srcL, Xc, B, 10240, s_);
@@ -352,7 +352,7 @@ const float* Engine::verify(const std::vector<int>& ids, const std::vector<int>&
   return lg;
 }
 
-// P020: apply the pending GDN rows of these slots (gdn_commit over all GDN layers, one launch) before any use of their
+// P2504: apply the pending GDN rows of these slots (gdn_commit over all GDN layers, one launch) before any use of their
 // state other than a verify. Nothing to do in the common case (no pending rows).
 void Engine::gdn_flush_slots(const std::vector<int>& slots) {
   std::vector<int> fs, n;
@@ -378,7 +378,7 @@ void Engine::commit(const std::vector<int>& n) {
   if (B == 0 || int(n.size()) != B) qlog::fail("commit", "no previous verify, or n has %zu entries ≠ %d sequences", n.size(), B);
   for (int b = 0; b < B; b++)
     if (n[b] < 0 || n[b] > spec_rows_[b]) qlog::fail("commit", "sequence %d: n %d (0…%d)", b, n[b], spec_rows_[b]);
-  if (spec_p20_) {  // P020: the GDN rows stay pending; the slot's next verify (or a flush) applies them
+  if (spec_p20_) {  // P2504: the GDN rows stay pending; the slot's next verify (or a flush) applies them
     for (int b = 0; b < B; b++) slots_[spec_slot_[b]]->gdn_pn = n[b];
   } else {
     // GDN: replay the first n rows of every layer's record, one launch (pair = layer · B + b)

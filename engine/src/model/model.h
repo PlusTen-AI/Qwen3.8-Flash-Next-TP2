@@ -221,7 +221,7 @@ class Engine {
   bf16 *Xa_ = nullptr, *Xb_ = nullptr;  // MTP: gathered/normed hidden rows, head state (multi-stream) [max_rows, 10240]
   bf16* Xh_ = nullptr;                  // hold_hidden: target rows kept for a deferred head pass [max_rows, 10240]
   const bf16* head_src_ = nullptr;      // gather source override of the next mtp_core (mtp_step_held)
-  std::vector<int> head_last_ = std::vector<int>(64);  // after mtp_core: row of Xb_ with each sequence's hidden (P023)
+  std::vector<int> head_last_ = std::vector<int>(64);  // after mtp_core: row of Xb_ with each sequence's hidden (P3002)
   int* d_src_ = nullptr;
   void mtp_upload();
   // the head over M rows whose token ids are already in d_ids_ (mtp_step copies them; the draft chain samples into it)
@@ -254,9 +254,9 @@ class Engine {
   uint64_t *d_seed_ = nullptr, *d_ctr_ = nullptr;
   bool spec_ = false;                                // inside verify(): GDN records instead of advancing
   std::vector<int> spec_slot_, spec_pos0_, spec_rows_;  // the last verify step's sequences (for commit)
-  // P020 gdn_fused_commit: commit(n) leaves the GDN rows pending (Slot::gdn_pn); the next verify of the slot applies
+  // P2504 gdn_fused_commit: commit(n) leaves the GDN rows pending (Slot::gdn_pn); the next verify of the slot applies
   // them inside its GDN kernel (one S read + write per round); any other use of the state flushes them first
-  bool spec_p20_ = false;  // the last verify ran with P020
+  bool spec_p20_ = false;  // the last verify ran with P2504
   int* d_npend_ = nullptr; // [max B] pending rows of the verify's sequences
   void gdn_flush_slots(const std::vector<int>& slots);
   GdnState** d_cst_ = nullptr;                       // commit: [36 · slots] states, records, [slots] n
@@ -301,7 +301,7 @@ class Engine {
   long gtick_ = 0;
   void graph_run(const std::vector<long>& key, int nparts, const std::function<void(int)>& part);
   const std::vector<int>& graph_bounds() const;  // P383: the target step's graph parts as layer bounds {0, …, 48}
-  // P023 in batch mode: the last rows' source rows, positions, seq_start {0 … B} and RoPE rows, sent before the pass
+  // P3002 in batch mode: the last rows' source rows, positions, seq_start {0 … B} and RoPE rows, sent before the pass
   int *d_src2_ = nullptr, *d_pos2_ = nullptr, *d_seq3_ = nullptr, *d_rp2_ = nullptr;
   // the per-step pointer arrays, `slots` entries each, in one block (one copy a step): d_pc_ · d_npend_ · per layer its
   // QSA cache or GDN state pointers, verify records, pending records · the MTP layer's QSA cache pointers
@@ -315,7 +315,7 @@ class Engine {
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<RdmaAR> rdma_;  // P001: SM-free RDMA all-reduce (bf16 sums); NCCL keeps the logits gather
   void ar(bf16* p, size_t n, cudaStream_t s);
-  cudaStream_t s_ = nullptr, cs_ = nullptr;  // compute, all-reduce (P002)
+  cudaStream_t s_ = nullptr, cs_ = nullptr;  // compute, all-reduce (P260)
   cudaEvent_t ev_rdy_[2], ev_rdy2_[2], ev_part_[2], ev_bo_[2];
   std::vector<std::unique_ptr<Layer>> L_;
   HcW final_;

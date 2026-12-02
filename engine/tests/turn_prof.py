@@ -2,7 +2,7 @@
 snapshot — restore, the new rows minus the last as one prefill chunk (target step + MTP head over it), (snapshot,
 skipped here), the last row, spec_begin (first token + drafts). As bench_lite's "next turn": --base tokens already in the slot (snapshot
 at base), --new tokens added. Each case is timed --reps times after one untimed run (restore makes them identical).
-Cases: --patch (default P002 ar_overlap) on / off; with --prof one more run per case for the op-group shares of the big
+Cases: --patch (default P260 ar_overlap) on / off; with --prof one more run per case for the op-group shares of the big
 step. --base may be a list (ascending): the slot is filled on to each base in turn.
 Screen (rank 0): one line per case — ms total and per part.
   tools/tp2.sh turn python3 engine/tests/turn_prof.py [--base 129843 --new 6695 --prof]

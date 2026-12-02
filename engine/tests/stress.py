@@ -1,5 +1,5 @@
 """Stress loop (run through tools/tp2.sh) for intermittent faults: --iters rounds of reset → prefill --ctx tokens in
---chunk rows (P002 two-lane mode for ≥ 2048-row chunks) → --decode plain steps, with the logits of every round compared
+--chunk rows (P260 two-lane mode for ≥ 2048-row chunks) → --decode plain steps, with the logits of every round compared
 to the first round's (bitwise; a race that corrupts values without faulting shows up here). Progress goes to the log
 file; the screen gets one line at the end (or the CUDA error of a fault). Patches via Q38_PATCHES as usual.
   Q38_PATCHES=-rdma_ar tools/tp2.sh stress python3 engine/tests/stress.py --iters 40"""

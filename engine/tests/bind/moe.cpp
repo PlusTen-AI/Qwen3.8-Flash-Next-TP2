@@ -1,5 +1,5 @@
 // Test binding for the MoE family (engine/src/kernels/moe.cu): upload per (rank, layer), forward with debug outputs,
-// silu_and_mul check, CUDA-graph timing, P014 / P017 copies, P022 routing state.
+// silu_and_mul check, CUDA-graph timing, P1200 / P2605 copies, P2606 routing state.
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 
@@ -132,7 +132,7 @@ std::vector<int> frag_perm(int K) {  // perm[k] = position of element k in a fra
   return p;
 }
 
-// P014 moe_scale4
+// P1200 moe_scale4
 int upload_mtp(int rank) {
   Hs[next_h] = q38::moe_upload(*Ws.at(rank), "mtp.layers.0.mlp.", true);
   CUDA_CHECK(cudaDeviceSynchronize());
@@ -163,7 +163,7 @@ std::vector<long long> p014_set(int h, int e, torch::Tensor t) {
   return v;
 }
 
-// P017 router_pack12
+// P2605 router_pack12
 constexpr int64_t kRouterVals = int64_t(q38::kExperts) * q38::kHidden;
 std::vector<long long> p017_info(int h) {
   std::vector<long long> v(5);
@@ -195,7 +195,7 @@ std::tuple<torch::Tensor, std::vector<long long>> p017_roundtrip(torch::Tensor w
   return {out, v};
 }
 
-// P022 route_fast: the routing state the last decode call on h left (plan int32 [moe_p022_plan_ints], sig fp32 [M],
+// P2606 route_cta48: the routing state the last decode call on h left (plan int32 [moe_p022_plan_ints], sig fp32 [M],
 // xf bf16 [M, 2560] in B-fragment order); cuda tensors
 std::vector<torch::Tensor> p022_state(int h, int M) {
   auto o = torch::TensorOptions().device(torch::kCUDA);

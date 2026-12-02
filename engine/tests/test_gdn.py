@@ -1,5 +1,5 @@
 """GDN core (src/kernels/gdn.cu): upload, torch reference, golden dump (teacher forcing per request), T>1 and batch
-invariance (bitwise), timing; P005 gdn_fast_prefill (p005_gdn_fast_prefill.cuh) bitwise vs base and its timing;
+invariance (bitwise), timing; P2503 gdn_fast_prefill (p005_gdn_fast_prefill.cuh) bitwise vs base and its timing;
 speculative rows (gdn_core_spec + gdn_commit) bitwise vs gdn_core on the accepted rows, and their timing.
 
 Golden per request: zero state, then every step's rows in order through the kernel (prefill: all prompt rows from the
@@ -341,7 +341,7 @@ _p005_real = None
 
 
 def test_p005_bitwise(ctx):
-    """P005 gdn_fast_prefill kernel (forced for every T) == base kernel, bitwise: core, o, S, conv state. Layers 0, 46;
+    """P2503 gdn_fast_prefill kernel (forced for every T) == base kernel, bitwise: core, o, S, conv state. Layers 0, 46;
     T = 1, 16, 61, 2048, 8192 × B = 1, 2 (+ one mixed batch with an empty sequence); real prefill rows and random rows;
     random non-zero start states; slot order ≠ batch order."""
     m = _mod(ctx)
@@ -380,7 +380,7 @@ def test_p005_bitwise(ctx):
 
 
 def test_p005_perf(ctx):
-    """µs per call (µs/layer), base vs P005 (engine dispatch: patch kernel from 32 rows per sequence, decode keeps the
+    """µs per call (µs/layer), base vs P2503 (engine dispatch: patch kernel from 32 rows per sequence, decode keeps the
     base kernel): CUDA graph of back-to-back calls, best of 5, cold state sets cycled. Pass: T=8192 ≤ 4000 µs and decode
     B1/T1 not slower than base (+5 % noise)."""
     import time
@@ -529,7 +529,7 @@ def test_spec_bitwise(ctx):
 def test_spec_chain(ctx):
     """A decode loop of 12 verify rounds, B = 3 (T random 1…16, n random 1…T, every 4th round 0…T; rejected rows ≠
     the true continuation): spec + commit each round == plain gdn_core on the accepted rows each round == one gdn_core
-    call over all accepted rows of each sequence (prefill path: P005 if on), bitwise: S, conv, every accepted core
+    call over all accepted rows of each sequence (prefill path: P2503 if on), bitwise: S, conv, every accepted core
     row."""
     gen = torch.Generator().manual_seed(11)
     B, rounds = 3, 12
@@ -602,7 +602,7 @@ def test_spec_perf(ctx):
     return {"ok": ok, "msg": " · ".join(out) + " (n=4, graph·best, GPU shared)"}
 
 
-# ---- P020 gdn_fused_commit: the commit folded into the next verify (gdn_core_spec_pending, gdn_flush) ---------------
+# ---- P2504 gdn_fused_commit: the commit folded into the next verify (gdn_core_spec_pending, gdn_flush) ---------------
 _REC = ((0, 24 * 4), (1536, 24 * 128 * 4), (198144, 8 * 128 * 4), (263680, 5120 * 2))  # eg | dl | k | x: offset, row B
 
 
@@ -613,7 +613,7 @@ def _rec_rows(rec, r, T):
 
 class _P020:
     """Two schemes over the same rounds. A (today): gdn_core_spec + gdn_commit per round, one record per state slot.
-    B (P020): gdn_core_spec_pending — the previous round's kept rows are pending and applied by the next verify of that
+    B (P2504): gdn_core_spec_pending — the previous round's kept rows are pending and applied by the next verify of that
     sequence — with records double-buffered (record row 2·slot + parity, the verify writes the other one) or in place
     (record row = slot); gdn_flush applies pending rows before any other use. Sequence b lives in state slots
     _slots(li, B)[b]; pending n and parity are per sequence (all layers alike)."""
@@ -714,7 +714,7 @@ class _P020:
 
 
 def test_p020_bitwise(ctx):
-    """P020: two verify rounds + flush, every case: fused (gdn_core_spec_pending) == today (gdn_core_spec + gdn_commit)
+    """P2504: two verify rounds + flush, every case: fused (gdn_core_spec_pending) == today (gdn_core_spec + gdn_commit)
     bitwise — core rows (all rows, kept or not), records, the state each fused verify writes (== today's state before
     its commit), flushed S and conv, 3 plain rows after the flush, one-shot gdn_core over all kept rows. B = 1 and 3
     (slot order ≠ batch order), round-1 T = 1·2·5·13·16 with every n of sequence 0 (0 … T), random n (0 … T) of the
@@ -749,7 +749,7 @@ def test_p020_bitwise(ctx):
 
 
 def test_p020_chain(ctx):
-    """P020: decode loops of 16 rounds (B = 1 and 4 = the engine's slots): each round a random subset of the sequences
+    """P2504: decode loops of 16 rounds (B = 1 and 4 = the engine's slots): each round a random subset of the sequences
     in random order (absent ones keep their pending rows), T random 1…16, n random 1…T (every 4th round 0…T); every 3rd
     round a random subset is flushed and, half of the time, runs 1…4 plain rows (a prefill step) — fused vs today
     bitwise after every call (core, records, states), final flush == today == one gdn_core over all kept rows. Records
@@ -787,9 +787,9 @@ def test_p020_chain(ctx):
 
 
 def test_p020_perf(ctx):
-    """P020 µs. Per layer (CUDA graph of 300 calls, 40 cold state sets, best of 5): gdn_core_spec and the fused verify
+    """P2504 µs. Per layer (CUDA graph of 300 calls, 40 cold state sets, best of 5): gdn_core_spec and the fused verify
     at T = 5 with 4 pending rows, B = 1 and 4; gdn_commit of 36 layers (n = 4) per layer. Per round (the GDN part of one
-    verify round: 36 layers, T = 5, n = 4 — today 36 spec calls + one commit, P020 36 fused calls with double-buffered
+    verify round: 36 layers, T = 5, n = 4 — today 36 spec calls + one commit, P2504 36 fused calls with double-buffered
     records; one graph of 20 rounds, best of 5 alternating). Pass: fused round < today's at B = 1 and 4."""
     import time
     m = _mod(ctx)

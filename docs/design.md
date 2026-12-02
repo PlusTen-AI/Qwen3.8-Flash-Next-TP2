@@ -32,7 +32,7 @@ The reference is vLLM 0.32 serving that checkpoint (the reference deployment). T
 | PLE n-gram table | NVFP4, 128 shards | `kernels/hc`: the looked-up rows dequantized exactly to bf16 |
 | QSA cache (12 layers + the MTP's) | bf16: K ‖ V of the rank's KV head, raw indexer keys, one compressed key per 4 tokens (bf16 mean of 4 raw keys → norm → RoPE) | `kernels/qsa`: scores `Σ_h ReLU(q_h · k̂)` as bf16 MMA chains with fp32 sums, exact top-512 blocks (higher score, then lower block); attention bf16 `Q · Kᵀ` MMAs, fp32 exp2 softmax per 32-token tile, P bf16, `P · V` fp32, LSE merge in tile order, `bf16(o · σ(gate))` |
 | GDN state | S fp32 [128 × 128] a v-head (the checkpoint's `mamba_ssm_dtype`), conv history bf16 | `kernels/gdn`: conv products bf16 summed in fp32 + SiLU, the delta rule token by token in fp32, o bf16 before the gated norm |
-| bf16 tensors (HC modules, router, embedding, lm_head, PLE projections, the MTP head's projections and shared expert, norms, convs) | bf16 | `kernels/linear` / `kernels/hc` (bf16 MMA, fp32 accumulate; P012 / P013 / P017: lossless 12-bit copies for decode); the lm_head gives fp32 logits, no bf16 rounding |
+| bf16 tensors (HC modules, router, embedding, lm_head, PLE projections, the MTP head's projections and shared expert, norms, convs) | bf16 | `kernels/linear` / `kernels/hc` (bf16 MMA, fp32 accumulate; P2415 / P013 / P2605: lossless 12-bit copies for decode); the lm_head gives fp32 logits, no bf16 rounding |
 | vision tower | MXFP8 attention, NVFP4 MLPs and merger (W4A16), bf16 rest | PyTorch: the weights dequantized exactly to bf16, bf16 activations, fp32 accumulation, bias and global scale in fp32 before one bf16 rounding |
 
 Activations between kernels are bf16. Every kernel is deterministic and batch-invariant: a row's result is the same
@@ -52,7 +52,7 @@ inputs match the reference's. `engine/src/model/model.cc` is the step, `engine/s
   z / b / a, A_log and dt_bias likewise; out_proj in-split → bf16 all-reduce. Each rank keeps its heads' state.
 - **QSA** (12 layers): q (12 of 24 heads, with their gates) and k / v (1 of 2 KV heads) split; the indexer's
   projection and norms replicated, so both ranks select the same blocks (long prefill calls: each rank selects half the
-  rows and the block lists are exchanged, P024); o_proj in-split → all-reduce. Each rank caches its KV head's K ‖ V and
+  rows and the block lists are exchanged, P2120); o_proj in-split → all-reduce. Each rank caches its KV head's K ‖ V and
   a whole copy of the indexer keys.
 - **MoE** (48 layers): router replicated; every routed expert's intermediate halved (320 of 640 a rank: gate / up
   rows, down columns — each rank reads half of each selected expert), the shared expert likewise, its gate replicated;
@@ -63,7 +63,7 @@ inputs match the reference's. `engine/src/model/model.cc` is the step, `engine/s
 - **lm_head** split by vocabulary (124,160 a rank), fp32 logits all-gathered (NCCL) · **embedding** split by
   vocabulary, all-reduced (exact: one non-zero); a media row takes the tower's embedding on rank 0 and zeros on rank 1.
 - **MTP head**: fc_embedding / fc_hidden replicated; its QSA, experts and bf16 shared expert split as the decoder's;
-  the draft logits from this rank's lm_head half (P006).
+  the draft logits from this rank's lm_head half (P801).
 - **Vision tower**: every block on both ranks — attention by heads (8 of 16), the MLPs by halves of their inner
   width; the fp32 partials of proj / fc2 / merger.fc2 are all-reduced over its own NCCL communicator before the global
   scale, the bias and the one bf16 rounding.
@@ -154,7 +154,7 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
 - Rollback after a verify: the QSA caches are positional — the next step rewrites every rejected position before
   reading it. The GDN state is not written by a verify: it records each row (e^g, δ, k and the conv input; up to 16
   rows a sequence), and the commit replays the kept rows with the kernel's two roundings in order and shifts the conv
-  history — bitwise plain decoding's state (P020 folds the commit into the next verify). The PLE window is rebuilt
+  history — bitwise plain decoding's state (P2504 folds the commit into the next verify). The PLE window is rebuilt
   from its copy before the verify and the rows' conv inputs.
 
 ## Speculative decoding (`engine/src/model/mtp.cc`)
@@ -162,9 +162,9 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
 - **Drafter**: the checkpoint's MTP layer. Per row, `fc_embedding(GemmaRMSNorm(embed(next token)))` and `fc_hidden`
   over the GemmaRMSNorm of the target's multi-stream hidden after its last layer feed one QSA layer (its own cache),
   an MoE with W4A16 experts and a bf16 shared expert, its own HC modules and final mixer; the draft logits come from an
-  NVFP4 copy of this rank's lm_head half (P006; verification keeps the checkpoint's head). Each further draft continues
+  NVFP4 copy of this rank's lm_head half (P801; verification keeps the checkpoint's head). Each further draft continues
   from the head's own multi-stream output. A sampling request's drafts are drawn with its temperature / top-k / top-p
-  and seed, and those q rows go to the acceptance; greedy drafts are argmax. P023: a head pass over several rows of a
+  and seed, and those q rows go to the acceptance; greedy drafts are argmax. P3002: a head pass over several rows of a
   sequence writes every row's cache but runs attention, MoE, mixer and lm_head on its last row only.
 - **Drafts a round**: `decode.drafts` (4; 1 … 15; 0.1.7's `server.draft_depth`); a round verifies min(drafts,
   cap − 1) of them (its cap: `max_tokens`, the context, the first token the server could force) and leaves as many new
@@ -189,11 +189,11 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
 
 | family | what |
 |---|---|
-| `linear` | MXFP8 W8A16 and bf16 linears: a skinny decode GEMM (M ≤ 64) and tiled prefill tiles with the same per-row arithmetic (P004), the P013 12-bit copy, the NVFP4 draft lm_head (P006) |
-| `moe` | router + top-10 and the NVFP4 W4A16 experts with the MXFP8 shared expert in two launches at decode (P022 router), the large-M path for prefill (P010), P014 4-bit scales, P017 12-bit router |
-| `gdn` | the GDN core: conv, delta rule on the fp32 state, gated norm; verify records, commit, P020 fused commit; P005 prefill |
-| `qsa` | norms + RoPE / YaRN / mRoPE, cache writes, indexer scores, exact top-512 selection (P009 in prefill), sparse attention + LSE merge + gate (P021 at long context) |
-| `hc` | the HC modules (combine, grouped norm, down / up mix; P003 fused prefill, P012 12-bit copy, P015 after the all-reduce), the embedding, PLE |
+| `linear` | MXFP8 W8A16 and bf16 linears: a skinny decode GEMM (M ≤ 64) and tiled prefill tiles with the same per-row arithmetic (P004), the P013 12-bit copy, the NVFP4 draft lm_head (P801) |
+| `moe` | router + top-10 and the NVFP4 W4A16 experts with the MXFP8 shared expert in two launches at decode (P2606 router), the large-M path for prefill (P2714), P1200 4-bit scales, P2605 12-bit router |
+| `gdn` | the GDN core: conv, delta rule on the fp32 state, gated norm; verify records, commit, P2504 fused commit; P2503 prefill |
+| `qsa` | norms + RoPE / YaRN / mRoPE, cache writes, indexer scores, exact top-512 selection (P2119 in prefill), sparse attention + LSE merge + gate (P2300 at long context) |
+| `hc` | the HC modules (combine, grouped norm, down / up mix; P2414 fused prefill, P2415 12-bit copy, P2416 after the all-reduce), the embedding, PLE |
 | `mtp` | the MTP head's glue: Gemma norms, the shared-expert add, row gathers |
 | `sample` | sampling (temperature, top-k / top-p / min-p, penalties, Philox seeds), `spec_accept` (P016 block verification), P019 candidates |
 | `comm` | the dual-rail RDMA all-reduce (P001; CPU proxy, no SMs) |
@@ -204,7 +204,7 @@ One line per patch: number, name, default, what it changes. The base implementat
 variant (`kernels/<family>/pNNN_<name>.cuh` or a branch in `model.cc`) and has an off switch: `[patches] name = false`
 in `serve.local.toml`, or `Q38_PATCHES="+name,-name"`. A patch that changes arithmetic must give the base's bits
 ([engine/tests/patch_check.py](../engine/tests/patch_check.py): the logits of the prompt's last row and of greedy
-decode steps, the patch off against on). Patches that change only the drafts or how a round is verified (P006, P016,
+decode steps, the patch off against on). Patches that change only the drafts or how a round is verified (P801, P016,
 P168) keep the output distribution ([engine/tests/spec_check.py](../engine/tests/spec_check.py): greedy rounds give
 plain greedy's tokens with the fp32 logits rows bitwise; a seed gives the same tokens alone and in a batch, also when
 the draft depth changes every round).
@@ -217,8 +217,8 @@ the draft depth changes every round).
   CPU proxy, no SMs used: 16-byte LL lines up to 16 KiB, one fused kernel up to 1 MiB, 1 MiB chunks above; the sum is
   `bf16(float(a) + float(b))`, NCCL's two-rank bits. NCCL keeps the fp32 logits all-gather (and every all-reduce with
   the patch off).
-- Prefill: P002 splits chunks above 8,192 rows into two lanes, one lane's all-reduces on a high-priority stream under
-  the other's compute; P008 runs the attention of 2,048–8,192-row chunks in two lanes and the MoE once, its all-reduce
+- Prefill: P260 splits chunks above 8,192 rows into two lanes, one lane's all-reduces on a high-priority stream under
+  the other's compute; P075 runs the attention of 2,048–8,192-row chunks in two lanes and the MoE once, its all-reduce
   in halves.
 
 ## Numerics against the reference

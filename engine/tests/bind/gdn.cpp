@@ -1,5 +1,5 @@
 // Test binding for the GDN core (engine/src/kernels/gdn.cu): upload, run on torch tensors, timing; speculative rows
-// (gdn_core_spec + gdn_commit) with records kept in a uint8 tensor [slots, gdn_rec_bytes()]; P020 (gdn_core_spec_pending
+// (gdn_core_spec + gdn_commit) with records kept in a uint8 tensor [slots, gdn_rec_bytes()]; P2504 (gdn_core_spec_pending
 // + gdn_flush) with records addressed by their own row lists.
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
@@ -20,7 +20,7 @@ q38::GdnState** d_ptr = nullptr; // [cap] pointers
 q38::GdnRec* d_rec = nullptr;    // [cap] structs
 q38::GdnRec** d_rp = nullptr;    // [cap] pointers
 int* d_seq = nullptr;            // [cap + 1] (commit: n per sequence)
-q38::GdnRec* d_prec = nullptr;   // P020: [cap] pending record structs
+q38::GdnRec* d_prec = nullptr;   // P2504: [cap] pending record structs
 q38::GdnRec** d_pp = nullptr;    // [cap] pointers
 int* d_np = nullptr;             // [cap] pending rows per sequence
 int cap = 0;
@@ -84,6 +84,20 @@ std::vector<torch::Tensor> upload(int i) {
   return {cw, A, dt, nw};
 }
 
+// Random-weight tests (no checkpoint; common tests/test_delta.py): layer i's core fields from device tensors conv_w
+// [5120,4] bf16, A [24] f32 (= −exp(A_log)), dt_bias [24] f32, norm_w [128] bf16 — kept alive here.
+std::map<int, std::vector<torch::Tensor>> keep;
+void set_weights(int i, torch::Tensor conv_w, torch::Tensor A, torch::Tensor dt_bias, torch::Tensor norm_w) {
+  keep[i] = {conv_w.contiguous(), A.contiguous(), dt_bias.contiguous(), norm_w.contiguous()};
+  const auto& k = keep[i];
+  TORCH_CHECK(k[0].numel() == 5120 * 4 && k[1].numel() == 24 && k[2].numel() == 24 && k[3].numel() == 128, "shapes");
+  q38::GdnW g;
+  g.conv_w = reinterpret_cast<const q38::bf16*>(k[0].data_ptr());
+  g.A = k[1].data_ptr<float>(), g.dt_bias = k[2].data_ptr<float>();
+  g.norm_w = reinterpret_cast<const q38::bf16*>(k[3].data_ptr());
+  L[i] = g;
+}
+
 // qkvz [M,8192] bf16, ba [M,48] bf16, S [N,24,128,128] f32, conv [N,3,5120] bf16 (state slots), slots [B] (slot of
 // sequence b), seq_start [B+1] (host list), core [M,3072] bf16, o [M,3072] bf16 or None.
 void run(int i, torch::Tensor qkvz, torch::Tensor ba, torch::Tensor S, torch::Tensor conv, std::vector<int> slots,
@@ -129,7 +143,7 @@ void commit(torch::Tensor S, torch::Tensor conv, torch::Tensor rec, std::vector<
   CUDA_CHECK(cudaStreamSynchronize(s));
 }
 
-// ---- P020 gdn_fused_commit: records addressed separately from states (double-buffered: rec rows ≠ state slots) ------
+// ---- P2504 gdn_fused_commit: records addressed separately from states (double-buffered: rec rows ≠ state slots) ------
 // Record structs / pointers of rows idx[p] of rec [N, rec_bytes] into the given device arrays.
 void put_recs(const torch::Tensor& rec, const std::vector<int>& idx, q38::GdnRec* drec, q38::GdnRec** dptr,
               cudaStream_t s) {
@@ -297,7 +311,7 @@ double bench_spec_pending(int i, int B, int T, int pend, int iters, int sets, in
 }
 
 // µs per verify round of the GDN part: `layers` layers (layer i's weights) × B sequences of T rows, keeping n rows per
-// round. fused = false: today — gdn_core_spec per layer, then one gdn_commit of all layers; true: P020 —
+// round. fused = false: today — gdn_core_spec per layer, then one gdn_commit of all layers; true: P2504 —
 // gdn_core_spec_pending per layer (records double-buffered, the parity alternating per round, n pending). One CUDA
 // graph of `rounds` rounds (even) after a warm replay; states random small floats, 36 · B · 1.57 MB ≫ L2.
 double bench_round(int i, int layers, int B, int T, int n, int rounds, bool fused) {
@@ -407,7 +421,7 @@ double bench_commit(int layers, int B, int n, int iters) {
   cudaEventDestroy(e0), cudaEventDestroy(e1);
   return 1000.0 * ms / iters;
 }
-// P005 gdn_fast_prefill on/off inside this process (base vs patch); min_rows: rows per sequence from which the patch
+// P2503 gdn_fast_prefill on/off inside this process (base vs patch); min_rows: rows per sequence from which the patch
 // kernel is taken (engine default 32; 1 = every call). Returns the previous (on, min_rows).
 std::tuple<bool, int> set_patch(bool on, int min_rows) {
   const bool was = q38::patch::on(q38::patch::gdn_fast_prefill);
@@ -419,6 +433,7 @@ std::tuple<bool, int> set_patch(bool on, int min_rows) {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("open", &open);
   m.def("upload", &upload);
+  m.def("set_weights", &set_weights);
   m.def("run", &run);
   m.def("bench", &bench);
   m.def("set_patch", &set_patch);

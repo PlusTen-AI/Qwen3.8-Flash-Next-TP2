@@ -1,4 +1,4 @@
-// p014_moe_scale4.cuh — P014 moe_scale4: the decode MoE kernel (k_experts, M ≤ 64) reads the routed experts' NVFP4 block
+// p014_moe_scale4.cuh — P1200 moe_scale4: the decode MoE kernel (k_experts, M ≤ 64) reads the routed experts' NVFP4 block
 // scales from a lossless 4-bit copy when patch::on(moe_scale4). The expanded e4m3 bytes stay in the expert block (kS13,
 // kS2): the large-M path (moe_large.cuh) and the patch off read them, and an escaped row (below) reads them too. Included
 // by moe.cu inside its anonymous namespace (T13, KP, KS1, KS2, T2, kW13, kS13, kW2, ld_stream…).

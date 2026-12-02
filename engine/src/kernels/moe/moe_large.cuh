@@ -781,7 +781,7 @@ __global__ void __launch_bounds__(128, 2) k_sdown(LArgs a) {
   }
 }
 
-#include "kernels/moe/p010_moe_down_tune.cuh"  // P010: k_down_sup / k_sdown variants (namespace p010)
+#include "kernels/moe/p010_moe_down_tune.cuh"  // P2714: k_down_sup / k_sdown variants (namespace p010)
 
 // tests: h_s → B-fragment order (the decode path's debug layout)
 __global__ void k_hperm(const bf16* hs, bf16* dst, int M) {

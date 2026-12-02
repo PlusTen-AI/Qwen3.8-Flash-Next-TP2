@@ -1,6 +1,6 @@
-// p022_route_fast.cuh — P022 route_fast: a shorter path from the decode router's last MMA to plan_ready (k_route22,
+// p022_route_fast.cuh — P2606 route_cta48: a shorter path from the decode router's last MMA to plan_ready (k_route22,
 // M ≤ 64) and the routed expert stream started as soon as the plan is there (k_experts22), when
-// patch::on(route_fast). Included by moe.cu inside its anonymous namespace, after k_experts and launch_pdl (Args,
+// patch::on(route_cta48). Included by moe.cu inside its anonymous namespace, after k_experts and launch_pdl (Args,
 // Plan, Sync, kRouteBlocks, p017, the k_experts items…).
 //
 // Where k_route's time to plan_ready went (stamped scratch build; results/runs/20261113-p022/README.txt), M = 20, µs after
@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(p022::kThreads, 1) k_route22(Args a) {
   for (int t = 0; t < NT; t++)
     if (t < nt) red[(warp * NT + t) * 32 + lane] = make_float4(acc[t][0], acc[t][1], acc[t][2], acc[t][3]);
   __syncthreads();
-  if (warp < nt) {  // warp t adds the 8 K-slices of token tile t in warp order → fp32 partial (P022 layout)
+  if (warp < nt) {  // warp t adds the 8 K-slices of token tile t in warp order → fp32 partial (P2606 layout)
     const int t = warp;
     float c[4] = {0.f, 0.f, 0.f, 0.f};
     for (int w8 = 0; w8 < 8; w8++) {
@@ -422,7 +422,7 @@ void launch_route(const Args& a, cudaStream_t s) {
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_route22<NT, P17>, a));
 }
 
-// the decode MoE call with the patch on: k_route22, then k_experts22 as its programmatic dependent (P017 / P014 as
+// the decode MoE call with the patch on: k_route22, then k_experts22 as its programmatic dependent (P2605 / P1200 as
 // set in Args, as moe.cu's launch)
 template <int NT>
 void launch(const Args& a, cudaStream_t s) {

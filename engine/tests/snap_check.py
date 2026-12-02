@@ -1,5 +1,5 @@
-"""Snapshot inside a step (P011 last_row_in_chunk; run through tools/tp2.sh): for prompts of several lengths (one lane,
-P008 two attention lanes, P002 two lanes) and snapshot rows at the start, the lane boundary and the last row —
+"""Snapshot inside a step (P806 last_row_in_chunk; run through tools/tp2.sh): for prompts of several lengths (one lane,
+P075 two attention lanes, P260 two lanes) and snapshot rows at the start, the lane boundary and the last row —
   old: step(rows before r) → snapshot → step(rows r …)          new: step(all rows, snap_row = r)
 → the logits of the last row, then of 4 more decode steps, are bitwise equal; restore() gives the same token count on
 both slots and replaying rows r … plus the decode rows from the restored states gives bitwise equal logits again.

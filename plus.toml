@@ -32,7 +32,8 @@ overrides = [
 ]
 # common files this engine's repo does not have (tools/export.sh leaves them out): base's frame (program, cache, spec,
 # stage, step, lanes, misc) would be compiled into this engine by its source globs, the rest is unused by its server and
-# tools
+# tools; the tests of the kernel libraries it does not build (gemm, moe_common, latent, idxsel, mhc — their headers
+# stay, except idxsel's: it does not compile here)
 omit = [
   "docs/frame.md",
   "docs/ladder.md",
@@ -49,6 +50,8 @@ omit = [
   "engine/src/core/stage.h",
   "engine/src/core/step.cc",
   "engine/src/core/step.h",
+  "engine/src/kernels/idxsel/idxsel.cuh",
+  "engine/src/kernels/idxsel/idxsel.h",
   "engine/src/kernels/linear/p098_lin12_prefill.cuh",
   "engine/src/kernels/linear/p114_lin_pair.cuh",
   "engine/src/kernels/linear/p670_lin_parts.cuh",
@@ -56,11 +59,23 @@ omit = [
   "engine/src/kernels/misc/misc.h",
   "engine/src/kernels/misc/p350_l2pf.cuh",
   "engine/tests/bind/frame.cpp",
+  "engine/tests/bind/gemmlib.cpp",
+  "engine/tests/bind/gemmlib_inst.cu",
+  "engine/tests/bind/idxsel.cpp",
+  "engine/tests/bind/idxsel_k.cu",
+  "engine/tests/bind/latent.cpp",
+  "engine/tests/bind/mhclib.cpp",
+  "engine/tests/bind/mhclib_k.cu",
   "engine/tests/conc_prof.py",
   "engine/tests/fake_engine.py",
   "engine/tests/mem_report.py",
   "engine/tests/step_prof.py",
   "engine/tests/test_frame.py",
+  "engine/tests/test_gemmlib.py",
+  "engine/tests/test_idxsel.py",
+  "engine/tests/test_latent.py",
+  "engine/tests/test_mhc.py",
+  "engine/tests/test_moe_common.py",
   "server/test_sched.py",
   "tools/agent.sh",
   "tools/build.sh",

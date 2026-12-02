@@ -1,4 +1,4 @@
-// p012_hc_pack12.cuh — P012 hc_pack12 (patches.def): the decode-path HC kernels (M < kHcBigRows, 64-row passes) read a
+// p012_hc_pack12.cuh — P2415 hc_pack12 (patches.def): the decode-path HC kernels (M < kHcBigRows, 64-row passes) read a
 // lossless 12-bit copy of the down (320 lora rows) and up weights instead of bf16 (−25 % of the bytes every decode step
 // reads per module). Included by hc.cu inside its anonymous namespace after the host helpers; the prefill paths and the
 // base decode kernels keep reading the bf16 copy (both copies stay on the device).
@@ -478,7 +478,7 @@ void* pack(const uint16_t* dn, const uint16_t* up, const std::vector<uint16_t>& 
   g_st.modules++;
   if (!ok) {
     g_st.bf16_modules++;
-    qlog::warn("hc", "P012: row with exponent out of range → bf16 kernel for this module");
+    qlog::warn("hc", "P2415: row with exponent out of range → bf16 kernel for this module");
     return nullptr;
   }
   std::vector<uint32_t> head(kOEnt / 4, 0u);
@@ -520,7 +520,7 @@ void* pack(const uint16_t* dn, const uint16_t* up, const std::vector<uint16_t>& 
   k_verify<<<kDnChunks + kUpTiles / 4, 128>>>(d, static_cast<const uint4*>(Wd), static_cast<const uint4*>(Wu), g_bad);
   unsigned bad[2];
   CUDA_CHECK(cudaMemcpy(bad, g_bad, 8, cudaMemcpyDeviceToHost));
-  if (bad[0] || bad[1]) qlog::fail("hc", "P012: 12-bit decode ≠ bf16 (fragments %u · lists %u)", bad[0], bad[1]);
+  if (bad[0] || bad[1]) qlog::fail("hc", "P2415: 12-bit decode ≠ bf16 (fragments %u · lists %u)", bad[0], bad[1]);
   g_st.values += 2LL * kHcRank * D, g_st.exc += nexc;
   g_st.max_dn_list = std::max(g_st.max_dn_list, mxd), g_st.max_up_list = std::max(g_st.max_up_list, mxu);
   return d;

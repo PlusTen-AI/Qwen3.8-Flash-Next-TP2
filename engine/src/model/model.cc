@@ -18,7 +18,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   if (c.ctx > kQsaMaxPos)
     qlog::fail("engine", "ctx %d > %d: the QSA layers serve positions below %d (kernels/qsa/qsa.h kQsaMaxPos)", c.ctx,
                kQsaMaxPos, kQsaMaxPos);
-  {  // P002's all-reduce stream at the highest priority: its copy/add kernels take SMs as soon as compute CTAs retire
+  {  // P260's all-reduce stream at the highest priority: its copy/add kernels take SMs as soon as compute CTAs retire
     // (16K chunk: AR stalls 8.3 → 0.5 %). Compute one step below it and above the default (the vision tower runs on a
     // default-priority stream in the same process: decode CTAs go first as its CTAs retire)
     int lo = 0, hi = 0;
@@ -195,7 +195,7 @@ void Engine::reset(int s) {
       ck_[id].len = -1, ck_[id].slot = -1;
       if (id >= c_.slots) ck_unmap(id);  // the stream is idle here (synchronised above with the pool)
     }
-  sl.gdn_pn = 0;       // P020: pending GDN rows are dropped with the state (never applied to the zeroed one)
+  sl.gdn_pn = 0;       // P2504: pending GDN rows are dropped with the state (never applied to the zeroed one)
   spec_slot_.clear();  // a pending verify of any slot is void after a reset
 }
 
@@ -239,7 +239,7 @@ void Engine::ck_unmap(int id) {
 void Engine::ckpt_save(int s, int id) {
   if (id < 0 || id >= int(ck_.size())) qlog::fail("ckpt", "buffer %d of %zu", id, ck_.size());
   ck_map(s, id);         // KvFull before anything changes
-  gdn_flush_slots({s});  // P020: the checkpoint holds the committed state
+  gdn_flush_slots({s});  // P2504: the checkpoint holds the committed state
   for (int gi = 0; gi < kGdnLayers; gi++) snap_part(s, id, gi);
   snap_part(s, id, -1);
   ck_[id].slot = s, ck_[id].len = int(hist_[s].size());
@@ -265,7 +265,7 @@ void Engine::ck_restore(int s, const void* mem) {
     p += kSnapConv;
   }
   CUDA_CHECK(cudaMemcpyAsync(sl.ple_conv, p, kSnapPle, cudaMemcpyDeviceToDevice, s_));
-  sl.gdn_pn = 0;  // P020: pending GDN rows belonged to the overwritten state — dropped, never applied
+  sl.gdn_pn = 0;  // P2504: pending GDN rows belonged to the overwritten state — dropped, never applied
   spec_slot_.clear();
 }
 
@@ -783,7 +783,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     kv_ensure(slot[b], pos[seq_start[b + 1] - 1] + 1);  // KvFull before any state changes
   }
   for (auto [row, id] : sn) ck_map(slot[0], id);
-  // P020: a verify step applies its slots' pending GDN rows in its GDN kernels; any other step flushes them first
+  // P2504: a verify step applies its slots' pending GDN rows in its GDN kernels; any other step flushes them first
   const bool p20 = spec_ && mtp_ && patch::on(patch::gdn_fused_commit);
   if (!p20) gdn_flush_slots(slot);
   if (spec_) spec_p20_ = p20;
@@ -823,7 +823,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
     if (spec_ && !l.qsa) {
       std::vector<GdnRec*> rp(B), pp(B);
       for (int b = 0; b < B; b++) {
-        const int par = p20 ? slots_[slot[b]]->gdn_par : 1;  // without P020 always parity 0
+        const int par = p20 ? slots_[slot[b]]->gdn_par : 1;  // without P2504 always parity 0
         rp[b] = l.d_rec + 2 * slot[b] + (par ^ 1), pp[b] = l.d_rec + 2 * slot[b] + par;
       }
       up(l.d_rp, rp.data(), B * sizeof(void*));
@@ -839,18 +839,18 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   for (int b = 0; b < B; b++) pc[b] = slots_[slot[b]]->ple_conv;
   up(d_pc_, pc.data(), B * sizeof(void*));
 
-  // P002 only for chunks above one kernel call: two lanes read every weight twice (the MoE reads ~all experts at
+  // P260 only for chunks above one kernel call: two lanes read every weight twice (the MoE reads ~all experts at
   // these M), which outweighs the hidden all-reduces for smaller chunks (next turn 130K + 6,695: 1,644 → 1,558 ms
   // without the split; a 16K chunk as two 8K lanes stays ~7 % faster than 8K chunks)
-  constexpr int kMaxCall = 8192;  // rows per kernel call (workspaces); larger prefill chunks need two lanes (P002)
+  constexpr int kMaxCall = 8192;  // rows per kernel call (workspaces); larger prefill chunks need two lanes (P260)
   const bool overlap = patch::on(patch::ar_overlap) && B == 1 && M > kMaxCall && !taps;
-  // P008: chunks of 2048 … 8192 rows — attention in two lanes (each lane's all-reduce under the other's compute), the
+  // P075: chunks of 2048 … 8192 rows — attention in two lanes (each lane's all-reduce under the other's compute), the
   // MoE once over all rows (expert weights read once), its all-reduce in two halves
   const bool split_attn = patch::on(patch::ar_split_attn) && B == 1 && M >= 2048 && M <= kMaxCall && !taps;
-  if ((overlap ? (M + 1) / 2 : M) > kMaxCall) qlog::fail("step", "%d rows > %d rows per kernel call (up to twice that with P002 ar_overlap)", M, kMaxCall);
-  const int hlf = overlap ? M / 2 : M;  // row split used for the pre/post stages in overlap mode (P008: one stage)
+  if ((overlap ? (M + 1) / 2 : M) > kMaxCall) qlog::fail("step", "%d rows > %d rows per kernel call (up to twice that with P260 ar_overlap)", M, kMaxCall);
+  const int hlf = overlap ? M / 2 : M;  // row split used for the pre/post stages in overlap mode (P075: one stage)
 
-  // checkpoints inside the step: the lane holding a row — lanes are [0, M/2) and [M/2, M) in P002/P008 modes — runs its
+  // checkpoints inside the step: the lane holding a row — lanes are [0, M/2) and [M/2, M) in P260/P075 modes — runs its
   // GDN and PLE calls in pieces between the rows (one-sequence seq_start {0, n} each), the checkpoint copies in
   // between (same values: those calls give the same bits however a sequence's rows are split over calls)
   struct Piece { int r0, n, id; const int* seq; };  // rows [r0, r0 + n), or the checkpoint into buffer id (n = 0)
@@ -885,13 +885,13 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
         else run(p.r0, p.n, p.seq);
       }
   };
-  // P024: prefill calls of ≥ kP24Rows rows reaching position kP24Pos split the QSA selection between the ranks. Only
+  // P2120: prefill calls of ≥ kP24Rows rows reaching position kP24Pos split the QSA selection between the ranks. Only
   // with the RDMA all-reduce: its exchange is an NCCL call on s_, which must not run beside NCCL all-reduces on cs_.
   constexpr int kP24Rows = 1024, kP24Pos = 65536;
   const bool p24 = patch::on(patch::qsa_split_select) && rdma_ && patch::on(patch::rdma_ar);
   nmark_ = 0;
   // layers [L0, L1) of the forward: the embedding with the first, the final mixer and the head with the last (P383
-  // graph parts; the P002 / P008 lanes run whole: never in a graph)
+  // graph parts; the P260 / P075 lanes run whole: never in a graph)
   auto enqueue = [&](int L0, int L1) {
   if (L0 == 0) {
   qlog::where_layer() = -1;
@@ -907,7 +907,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   mark("hc");
   }
 
-  // One lane = rows [off, off+n) of the step. Normal path: one lane with all rows. P002 ar_overlap (prefill, one
+  // One lane = rows [off, off+n) of the step. Normal path: one lane with all rows. P260 ar_overlap (prefill, one
   // sequence): two lanes (halves); compute stays on s_ in order (kernel workspaces are shared), all-reduces go to cs_
   // so one half's all-reduce runs under the other half's compute. Same per-row arithmetic → bitwise equal.
   struct Lane { int off, n; const int* seq; int B; };
@@ -927,7 +927,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       const bf16* qkv = R2(t0_, o, l.q.qkv.n);
       int* so = taps ? d_sel_ : nullptr;
       const int* rpo = rp ? rp + size_t(o) * 6 : nullptr;
-      if (p24 && n >= kP24Rows && mp >= kP24Pos) {  // P024: this rank selects half the rows, the lists all-gathered
+      if (p24 && n >= kP24Rows && mp >= kP24Pos) {  // P2120: this rank selects half the rows, the lists all-gathered
         const QsaX x = qsa_split_select(l.q, qkv, d_pos_ + o, l.d_qp, ln.seq, ln.B, n, c_.rank, so, s_, mp, rpo);
         if (x.wide) comm_->all_gather_f32(static_cast<const float*>(x.mine), static_cast<float*>(x.all), x.bytes / 4, s_);
         else comm_->all_gather_bf16(static_cast<const bf16*>(x.mine), static_cast<bf16*>(x.all), x.bytes / 2, s_);
@@ -1006,7 +1006,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   };
 
   if (split_attn) {
-    const int h = M / 2;  // (next turn 130K + 6,695: lanes ½ 1,550 · ¼ 1,553 · 0.35 1,552 ms; full P002 lanes 1,546)
+    const int h = M / 2;  // (next turn 130K + 6,695: lanes ½ 1,550 · ¼ 1,553 · 0.35 1,552 ms; full P260 lanes 1,546)
     const int hs[4] = {0, h, 0, M - h};
     CUDA_CHECK(cudaMemcpyAsync(d_seq2_, hs, sizeof hs, cudaMemcpyHostToDevice, s_));
     const Lane ln[2] = {{0, h, d_seq2_, 1}, {h, M - h, d_seq2_ + 2, 1}}, all{0, M, d_seq_, B};
@@ -1124,7 +1124,7 @@ void Engine::head_compute(int M, int B, const std::vector<int>& seq_start, bool 
     dcopy(rows);
     yl = ylast_;
   }
-  // P006: the MTP head's passes read the quantized copy (draft logits only — the accept test keeps them as q)
+  // P801: the MTP head's passes read the quantized copy (draft logits only — the accept test keeps them as q)
   const Lin& lm = draft && mtp_ && patch::on(patch::draft_lm_q) ? mtp_->lm_q : lm_;
   float* mine = lg_half_ + size_t(c_.rank) * R * kVocabHalf;
   lin_forward_f32(lm, yl, mine, R, s_);

@@ -28,7 +28,7 @@ struct Engine::Layer {
   QsaCache** d_qp = nullptr;
   GdnRec* d_rec = nullptr;     // [2·slots] verify-step records (MTP): record (slot s, parity q) at d_rec + 2s + q
   GdnRec** d_rp = nullptr;     // [max B] records the verify writes
-  GdnRec** d_pp = nullptr;     // [max B] P020: pending records the verify applies first
+  GdnRec** d_pp = nullptr;     // [max B] P2504: pending records the verify applies first
 };
 
 struct Engine::Slot {
@@ -37,8 +37,8 @@ struct Engine::Slot {
   bf16* ple_conv = nullptr; // [9, 10240]
   QsaCache mq;              // MTP layer's QSA cache (if the head is loaded)
   void* gdn_rec = nullptr;  // verify records of the 36 GDN layers, two parities (gdn_rec_bytes() each)
-  int gdn_pn = 0;           // P020: kept rows of the last verify not yet applied to the GDN state (0 = none)
-  int gdn_par = 0;          // P020: parity of the record holding them
+  int gdn_pn = 0;           // P2504: kept rows of the last verify not yet applied to the GDN state (0 = none)
+  int gdn_par = 0;          // P2504: parity of the record holding them
   bf16* ple_snap = nullptr; // [9, 10240] PLE conv state before the last verify step
   bf16* ple_rec = nullptr;  // [16, 10240] PLE conv inputs of the last verify step's rows
   float* dq = nullptr;      // [15, vocab] logits the pending drafts were sampled from (q of the accept test); P019:
@@ -58,7 +58,7 @@ struct Engine::Mtp {
   const bf16* sh_g = nullptr;              // shared_expert_gate [2560]
   QsaCache* d_qc = nullptr;                // [slots]
   QsaCache** d_qp = nullptr;               // [max B]
-  Lin lm_q;                                // P006: NVFP4 / MXFP8 copy of this rank's lm_head half, draft passes only
+  Lin lm_q;                                // P801: NVFP4 / MXFP8 copy of this rank's lm_head half, draft passes only
 };
 
 // a flag set for a scope, restored when it ends (exceptions included)

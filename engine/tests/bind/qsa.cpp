@@ -103,8 +103,8 @@ std::vector<torch::Tensor> last_q(int M) {
   return {a, b};
 }
 
-// P021: the decode attention stage alone — variant 0 base (k_attn + k_merge), 1 k_pattn, 2 P021 as qsa_core runs it
-// (with the max_pos hint), 3 the P021 cluster kernel for any call. q [M,12,256] bf16, qkv [M,7296] bf16 (gates), sel
+// P2300: the decode attention stage alone — variant 0 base (k_attn + k_merge), 1 k_pattn, 2 P2300 as qsa_core runs it
+// (with the max_pos hint), 3 the P2300 cluster kernel for any call. q [M,12,256] bf16, qkv [M,7296] bf16 (gates), sel
 // [M,2052] i32, attn [M,3072] bf16 (out). No sync.
 void attn_stage(int variant, torch::Tensor q, torch::Tensor qkv, torch::Tensor sel, torch::Tensor ptrs, torch::Tensor seq,
                 torch::Tensor attn, int max_pos) {
@@ -122,13 +122,13 @@ void attn_stage(int variant, torch::Tensor q, torch::Tensor qkv, torch::Tensor s
 void patch_set(const std::string& name, bool on) { q38::patch::set(name, on); }
 bool patch_on(int id) { return q38::patch::on(q38::patch::Id(id)); }
 
-// P009: candidates per (row, key split) of the last round's first `rows` rows [rows, splits] and the fallback row count
+// P2119: candidates per (row, key split) of the last round's first `rows` rows [rows, splits] and the fallback row count
 // of the last call.
 std::tuple<torch::Tensor, int> p009_last(int rows) {
   const int *cnt, *fb;
   int ks;
   q38::qsa_p009_last(&cnt, &fb, &ks);
-  TORCH_CHECK(cnt && fb, "P009 not run");
+  TORCH_CHECK(cnt && fb, "P2119 not run");
   auto t = torch::empty({rows, ks}, torch::TensorOptions().device(torch::kCUDA).dtype(torch::kInt32));
   int n = 0;
   CUDA_CHECK(cudaDeviceSynchronize());

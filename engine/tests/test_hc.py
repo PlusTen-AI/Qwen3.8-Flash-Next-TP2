@@ -366,12 +366,12 @@ def test_perf(ctx):
     """hc_combine_mix µs at M=1,4,16,64 (cycling 8 modules, 105 MB > L2; best of 5, GPU shared) and PLE."""
     m = _mod(ctx)
     keys = [m.hc_load(f"{WP}layers.{i}.{s}_hyper_connection", True, False) for i in range(4) for s in ("attn", "mlp")]
-    pk = m.pack_blob(keys[0]).numel()  # P012 on (and packed at upload): the decode kernels read the 12-bit copy
+    pk = m.pack_blob(keys[0]).numel()  # P2415 on (and packed at upload): the decode kernels read the 12-bit copy
     was = m.p012(True)
     m.p012(was)
     on = pk > 0 and was
     nb =pk + 4 * 10240 * 2 if on else HC_BYTES
-    parts = ["P012" if on else "bf16"]
+    parts = ["P2415" if on else "bf16"]
     for M in (1, 4, 16, 64):
         us = m.bench_mix(keys, M, 64, 5)
         parts.append(f"M{M} {us:.1f}µs {nb / us / 1e3:.0f}GB/s")
@@ -543,9 +543,9 @@ def test_prefill_perf(ctx):
     return {"ok": True, "msg": " | ".join(parts)}
 
 
-# ---- P003 hc_fused_prefill (p003_hc_fused_prefill.cuh) ------------------------------------------------------------
+# ---- P2414 hc_fused_prefill (p003_hc_fused_prefill.cuh) ------------------------------------------------------------
 def test_p003(ctx):
-    """P003 on vs off in one process: X (in place), u, inj, lora bitwise for M = 384…8192 (odd sizes, offset rows) ×
+    """P2414 on vs off in one process: X (in place), u, inj, lora bitwise for M = 384…8192 (odd sizes, offset rows) ×
     attn / mlp inject modules, the final mixer, bo=None and inj=None (realistic rows: golden tiles + noise); then µs per
     module (bench_mix, cycling 8 modules) base vs patch at M = 2048 and 8192, best of 3 alternating runs."""
     m, bad = _mod(ctx), []
@@ -588,8 +588,8 @@ def test_p003(ctx):
                     t[on].append(m.bench_mix(keys, M, 16, 3))
             b, p = min(t[False]), min(t[True])
             parts.append(f"M{M} {b:.0f}→{p:.0f}µs ({b / p:.2f}×)")
-            lines.append(f"M={M}: base {b:.0f} µs · P003 {p:.0f} µs/module ({b / p:.2f}×; runs base "
-                         f"{' '.join(f'{v:.0f}' for v in t[False])} | P003 {' '.join(f'{v:.0f}' for v in t[True])})")
+            lines.append(f"M={M}: base {b:.0f} µs · P2414 {p:.0f} µs/module ({b / p:.2f}×; runs base "
+                         f"{' '.join(f'{v:.0f}' for v in t[False])} | P2414 {' '.join(f'{v:.0f}' for v in t[True])})")
         ctx.detail("\n".join(["== hc.p003"] + lines))
     finally:
         m.p003(was)
@@ -597,7 +597,7 @@ def test_p003(ctx):
                                    if not bad else "differs: " + " · ".join(bad[:4])) + " · " + " · ".join(parts)}
 
 
-# ---- P012 hc_pack12 (p012_hc_pack12.cuh) ----------------------------------------------------------------------------
+# ---- P2415 hc_pack12 (p012_hc_pack12.cuh) ----------------------------------------------------------------------------
 # packed block offsets (p12::kDnB, kUpB, kOScD, kOScU, kOEoD, kOEoU, kOEnt)
 _P12 = dict(dnB=4915200, upB=4915200, scD=9830400, scU=9831040, eoD=9851520, eoU=9852656, ent=9855232)
 _COLOFS = [0, 1, 0, 1, 8, 9, 8, 9]  # A fragment element → column offset (pack_tiles); rows g, g+8 (elements 2,3,6,7)
@@ -682,7 +682,7 @@ def _p12_unpack(blob):
 
 
 def test_p012_pack(ctx):
-    """P012 packing on every HC module of this rank (48×2 + final mixer + MTP 3), uploaded with the patch on: the upload
+    """P2415 packing on every HC module of this rank (48×2 + final mixer + MTP 3), uploaded with the patch on: the upload
     decodes every fragment on the device as the kernels do (fails on any difference); here an independent integer decode
     of the packed block (layout, row bases, exception lists) == the checkpoint's bf16 rows, bitwise."""
     m, bad = _mod(ctx), []
@@ -713,7 +713,7 @@ def test_p012_pack(ctx):
 
 
 def test_p012(ctx):
-    """P012 on vs off in one process: X (in place), u, inj, lora bitwise for M = 1 … 383 (decode path, two row offsets)
+    """P2415 on vs off in one process: X (in place), u, inj, lora bitwise for M = 1 … 383 (decode path, two row offsets)
     × attn / mlp / final mixer / MTP modules, bo=None, inj=None (realistic rows: golden tiles + noise); rows alone ==
     rows of an M=64 call with the patch on; then µs per module on vs off (bench_mix, 8 modules, best of 3 alternating)."""
     m, bad = _mod(ctx), []

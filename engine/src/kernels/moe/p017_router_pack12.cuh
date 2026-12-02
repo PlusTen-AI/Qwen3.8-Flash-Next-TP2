@@ -1,4 +1,4 @@
-// p017_router_pack12.cuh — P017 router_pack12: the decode router (k_route, M ≤ 64) reads a lossless 12-bit copy of the
+// p017_router_pack12.cuh — P2605 router_pack12: the decode router (k_route, M ≤ 64) reads a lossless 12-bit copy of the
 // bf16 router [512 × 2560] when patch::on(router_pack12). The bf16 fragments (MoeW::rt) stay: the large-M path
 // (moe_large.cuh), the patch off and an escaped span (below) read them. Included by moe.cu inside its anonymous
 // namespace (TR, KS1, kRouteBlocks, ld_stream…).

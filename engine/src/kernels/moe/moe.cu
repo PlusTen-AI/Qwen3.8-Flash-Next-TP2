@@ -20,13 +20,13 @@
 // shared bf16(bf16(sigmoid(bf16 logit))·bf16(down)), bf16 add.
 // (The reference quantises the shared down_proj input to MXFP8 even at decode; we keep it bf16 — lossless.)
 // M > 64 (prefill): moe_large.cuh, included below — same weights in place, same per-row fold points, bitwise equal rows.
-// P014 moe_scale4 (p014_moe_scale4.cuh): with the patch on, k_experts reads the routed experts' scales from a lossless
+// P1200 moe_scale4 (p014_moe_scale4.cuh): with the patch on, k_experts reads the routed experts' scales from a lossless
 // 4-bit copy (88,320 B per expert, built at upload) instead of the block's expanded e4m3 bytes (153,600 B) — the same
 // scale words reach sc_fp4, so the same bits; the expanded bytes stay for M > 64 and the patch off.
-// P017 router_pack12 (p017_router_pack12.cuh): with the patch on, k_route reads a lossless 12-bit copy of the bf16 router
+// P2605 router_pack12 (p017_router_pack12.cuh): with the patch on, k_route reads a lossless 12-bit copy of the bf16 router
 // (1,991,168 B per layer, built at upload) instead of its bf16 fragments (2,621,440 B) — the same A operands, the same
 // MMAs in the same order, so the same logits; the bf16 fragments stay for M > 64, the patch off and escaped spans.
-// P022 route_fast (p022_route_fast.cuh): with the patch on, k_route22 replaces k_route — the same router GEMV as 48
+// P2606 route_cta48 (p022_route_fast.cuh): with the patch on, k_route22 replaces k_route — the same router GEMV as 48
 // CTAs of 16 warps, one barrier stage instead of two (the last CTA forms the logits from the K-third partials itself)
 // and a faster routing tail on an SM of its own (top-3 lists for the top-10 rounds) — and k_experts22 replaces
 // k_experts (routed gate/up items queued ahead of the shared down items); same logits, top-k, plan, sig, xf, out.
@@ -101,9 +101,9 @@ struct Args {
   int* topk_out;
   float* topw_out;
   bf16 *dbg_routed, *dbg_shared;
-  const uint8_t* sc4;  // P014: 4-bit scale records [512][p014::kSC] (k_experts<true> only)
-  const uint8_t *rp, *rpb;  // P017: router 12-bit blocks, row bases (k_route<NT, true> only)
-  const uint32_t* rpx;      // P017: exception slots per warp span
+  const uint8_t* sc4;  // P1200: 4-bit scale records [512][p014::kSC] (k_experts<true> only)
+  const uint8_t *rp, *rpb;  // P2605: router 12-bit blocks, row bases (k_route<NT, true> only)
+  const uint32_t* rpx;      // P2605: exception slots per warp span
 };
 }  // namespace
 
@@ -117,10 +117,10 @@ struct MoeW {
   uint8_t* sw2 = nullptr;     // shared down [160][10][32][16 B]
   uint8_t* ss2 = nullptr;     // [160][8][10][2]
   bf16* sg = nullptr;         // shared_expert_gate [2560]
-  uint8_t* sc4 = nullptr;     // P014: routed scales, 4-bit records [512][88,320] (built when the patch is on at upload)
+  uint8_t* sc4 = nullptr;     // P1200: routed scales, 4-bit records [512][88,320] (built when the patch is on at upload)
   long long p14[5] = {};      // its build: scales, exceptions, items, items over 8 exceptions, escaped rows
-  uint8_t *rp = nullptr, *rpb = nullptr;  // P017: router 12-bit copy (blocks, bases; built when the patch is on at upload)
-  uint32_t* rpx = nullptr;                // P017: its exception slots
+  uint8_t *rp = nullptr, *rpb = nullptr;  // P2605: router 12-bit copy (blocks, bases; built when the patch is on at upload)
+  uint32_t* rpx = nullptr;                // P2605: its exception slots
   long long p17[5] = {};      // its build: values, exceptions, spans with exceptions, escaped spans, most in one span
   // per-layer scratch
   bf16 *xf = nullptr, *hs = nullptr, *hr = nullptr, *logits = nullptr, *y = nullptr, *se = nullptr;
@@ -214,7 +214,7 @@ __device__ __forceinline__ void dq_fp8(uint32_t w0, uint32_t w1, uint32_t lo, ui
 }
 
 
-#include "kernels/moe/p017_router_pack12.cuh"  // P017 router_pack12: 12-bit router copy, decode, host builder
+#include "kernels/moe/p017_router_pack12.cuh"  // P2605 router_pack12: 12-bit router copy, decode, host builder
 
 // ---- k_route ---------------------------------------------------------------------------------------------------------
 // Routing tail: softmax over 512 (fp32), top-10 (ties → lower id), renormalise; plan. One CTA (256 threads).
@@ -471,7 +471,7 @@ struct Chunk {
   uint4 b0, b1;  // B fragments (2 k-steps each)
 };
 
-#include "kernels/moe/p014_moe_scale4.cuh"  // P014 moe_scale4: 4-bit scale records, decode, host builder
+#include "kernels/moe/p014_moe_scale4.cuh"  // P1200 moe_scale4: 4-bit scale records, decode, host builder
 
 // routed token tile T (expert slot u, rows 8t..8t+7 of it), gate/up tile i, K part kp → fp32 partial; the last of the
 // KP × (token tiles of u) parts to finish adds the KP partials in order and writes h for all rows of u (B-fragment
@@ -823,14 +823,14 @@ void launch_pdl(void (*k)(P...), int grid, int block, cudaStream_t s, const Args
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, k, a));
 }
 
-#include "kernels/moe/p022_route_fast.cuh"  // P022 route_fast: k_route22 + k_experts22 (earlier plan, routed work first)
+#include "kernels/moe/p022_route_fast.cuh"  // P2606 route_cta48: k_route22 + k_experts22 (earlier plan, routed work first)
 
 template <int NT>
 void launch(const Args& a, cudaStream_t s) {
-  if (patch::on(patch::route_fast)) return p022::launch<NT>(a, s);  // P022 (read per call; a graph keeps the choice)
-  if (a.rp) launch_pdl(k_route<NT, true>, kRouteBlocks, 256, s, a);  // P017 (rp set only when on)
+  if (patch::on(patch::route_cta48)) return p022::launch<NT>(a, s);  // P2606 (read per call; a graph keeps the choice)
+  if (a.rp) launch_pdl(k_route<NT, true>, kRouteBlocks, 256, s, a);  // P2605 (rp set only when on)
   else launch_pdl(k_route<NT, false>, kRouteBlocks, 256, s, a);
-  if (a.sc4) launch_pdl(k_experts<true>, expert_blocks<true>(), 128, s, a);  // P014 (sc4 set only when on)
+  if (a.sc4) launch_pdl(k_experts<true>, expert_blocks<true>(), 128, s, a);  // P1200 (sc4 set only when on)
   else launch_pdl(k_experts<false>, expert_blocks<false>(), 128, s, a);
 }
 
@@ -876,7 +876,7 @@ std::vector<uint4> router_frags(const uint32_t* src) {
       }
   return rt;
 }
-// P017: the router's 12-bit copy from its bf16 bits [512][2560] (every value checked on the host in p017::build)
+// P2605: the router's 12-bit copy from its bf16 bits [512][2560] (every value checked on the host in p017::build)
 void p017_upload(MoeW* m, const uint16_t* w) {
   p017::Stats st;
   const p017::Copy c = p017::build(w, st);
@@ -917,7 +917,7 @@ MoeW* moe_upload(const Weights& W, const std::string& p, bool mtp) {
   // routed experts
   CUDA_CHECK(cudaMalloc(&m->ex, kEB * kExperts));
   std::vector<float> gs(3 * kExperts);
-  // P014: 4-bit scale records built from the same expanded bytes (every row checked on the host), when the patch is on
+  // P1200: 4-bit scale records built from the same expanded bytes (every row checked on the host), when the patch is on
   const bool p14 = patch::on(patch::moe_scale4);
   constexpr size_t SX = kS13 + kS2;
   std::vector<uint8_t> scx(p14 ? SX * kExperts : 0);  // the experts' expanded scales, as in the block
@@ -1000,12 +1000,12 @@ MoeW* moe_upload(const Weights& W, const std::string& p, bool mtp) {
     }
   }
 
-  // router bf16 [512, 2560] → k_route fragments (router_frags); P017: + its 12-bit copy when the patch is on
+  // router bf16 [512, 2560] → k_route fragments (router_frags); P2605: + its 12-bit copy when the patch is on
   {
     auto rw = need(W, p + "gate.weight", {kExperts, H});
     const std::vector<uint4> rt = router_frags(reinterpret_cast<const uint32_t*>(rw.data()));
     m->rt = dupload<uint4>(rt.data(), rt.size() * sizeof(uint4));
-    if (patch::on(patch::router_pack12)) p017_upload(m, reinterpret_cast<const uint16_t*>(rw.data()));  // P017
+    if (patch::on(patch::router_pack12)) p017_upload(m, reinterpret_cast<const uint16_t*>(rw.data()));  // P2605
     auto g = need(W, p + "shared_expert_gate.weight", {1, H});
     m->sg = dupload<bf16>(g.data(), g.size());
   }
@@ -1145,7 +1145,7 @@ void moe_silu_mul(const bf16* gu, bf16* h, int M, int n, cudaStream_t s) {
 
 int moe_frag_off(int k) { return frag_off(k); }
 
-// ---- P014 tests ---------------------------------------------------------------------------------------------------
+// ---- P1200 tests ---------------------------------------------------------------------------------------------------
 bool moe_p014_built(const MoeW* w) { return w->sc4 != nullptr; }
 
 void moe_p014_info(const MoeW* w, long long* v) { std::memcpy(v, w->p14, sizeof w->p14); }
@@ -1179,7 +1179,7 @@ void moe_p014_set_scales(MoeW* w, int e, const uint8_t* s13s2, long long* v) {
   CUDA_CHECK(cudaMemcpy(w->sc4 + p014::kSC * e, rec.data(), p014::kSC, cudaMemcpyHostToDevice));
 }
 
-// ---- P017 tests ---------------------------------------------------------------------------------------------------
+// ---- P2605 tests ---------------------------------------------------------------------------------------------------
 bool moe_p017_built(const MoeW* w) { return w->rp != nullptr; }
 
 void moe_p017_info(const MoeW* w, long long* v) { std::memcpy(v, w->p17, sizeof w->p17); }
@@ -1209,7 +1209,7 @@ void moe_p017_roundtrip(const uint16_t* bits, bf16* out, long long* v, cudaStrea
   for (void* p : {(void*)t.rt, (void*)t.rp, (void*)t.rpb, (void*)t.rpx}) CUDA_CHECK(cudaFree(p));
 }
 
-// ---- P022 tests ---------------------------------------------------------------------------------------------------
+// ---- P2606 tests ---------------------------------------------------------------------------------------------------
 void moe_p022_state(const MoeW* w, int M, int* plan, float* sig, bf16* xf, cudaStream_t s) {
   if (M <= 0 || M > kMaxM) qlog::fail("moe", "p022 state: M %d outside [1, %d]", M, kMaxM);
   CUDA_CHECK(cudaMemcpyAsync(plan, w->plan, sizeof(Plan), cudaMemcpyDeviceToDevice, s));

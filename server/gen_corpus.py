@@ -1,4 +1,4 @@
-"""Generate a token-frequency corpus from the running server (stdlib only; from the Mac), for the P006 draft vocabulary.
+"""Generate a token-frequency corpus from the running server (stdlib only; from the Mac), for the P801 draft vocabulary.
 Prompts: server/corpus_prompts.json (Korean / English / code / math / tool calls / other languages). Serving conditions:
 thinking on, server default sampling, seed per prompt, natural end up to --cap tokens, --par requests at once.
 Output: one JSON line per prompt {i, split, reasoning, content, tool_calls, usage} → --out (appends; done ids skipped).

@@ -1,4 +1,4 @@
-// p010_moe_down_tune.cuh — P010 moe_down_tune (patches.def): the routed down (+ shared gate/up) and the shared down +
+// p010_moe_down_tune.cuh — P2714 moe_down_tune (patches.def): the routed down (+ shared gate/up) and the shared down +
 // combine launches of the large-M MoE path with better DRAM behaviour. Included by moe_large.cuh inside its anonymous
 // namespace (LArgs, lup_item, swz, cp16, ldsm4, DS_SMEM, SD_SMEM, …); moe_large runs p010::down_sup / p010::sdown when
 // patch::on(moe_down_tune), otherwise k_down_sup / k_sdown unchanged.

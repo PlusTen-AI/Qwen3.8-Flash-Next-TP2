@@ -4,9 +4,11 @@
 // state, gated RMSNorm (plain w, sigmoid(z)) → core [M, 3072] (input of out_proj).
 // State per sequence (rank-local): S [24, 128(V), 128(K)] fp32 (config mamba_ssm_dtype; lossless), conv [3, 5120] bf16.
 // Rows of one sequence are consecutive (seq_start [B+1], device) and advance its state in order (T tokens, all kept;
-// speculative rows: gdn_core_spec + gdn_commit below).
+// speculative rows: gdn_core_spec + gdn_commit below). Decode / verify / commit are the common delta-rule library's
+// kernels (kernels/delta/delta.cuh) with Qwen's policy (gdn.cu); P2503's prefill kernel is this folder's.
 #pragma once
 #include "core/common.h"
+#include "kernels/delta/delta.h"
 #include "kernels/linear/linear.h"
 #include "core/weights.h"
 
@@ -22,17 +24,14 @@ struct GdnW {
 // Core fields only (conv_w, A, dt_bias, norm_w); the Lin projections are filled by the caller (model.cc, linear.h).
 GdnW gdn_upload(const Weights& W, int layer);
 
-struct GdnState {
-  float* S = nullptr;   // [24,128,128]
-  bf16* conv = nullptr; // [3,5120]
-};
+using GdnState = delta::State;  // S [24,128,128] fp32 | conv [3,5120] bf16
 
 void gdn_core(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16* core, GdnState* const* states,
               const int* seq_start, int B, int M, cudaStream_t s);
 // Same, plus o [M, 3072] bf16 (delta-rule output before the gated norm; golden `post.core_attn_out`) if o != nullptr.
 void gdn_core_tap(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16* core, bf16* o, GdnState* const* states,
                   const int* seq_start, int B, int M, cudaStream_t s);
-// P005 gdn_fast_prefill (patches.def): with the patch on, calls with M ≥ B · rows (default 32) run the warp-specialised
+// P2503 gdn_fast_prefill (patches.def): with the patch on, calls with M ≥ B · rows (default 32) run the warp-specialised
 // kernel (p005_gdn_fast_prefill.cuh, bit-identical); smaller ones (decode) keep the base kernel. Tests lower it to 1.
 // Returns the previous value.
 int gdn_set_fast_min_rows(int rows);
@@ -45,18 +44,17 @@ int gdn_set_fast_min_rows(int rows);
 // state untouched; gdn_commit then advances the state by the first n rows. Spec + commit(n) == gdn_core on those n
 // rows: S, conv state and core rows 0 … n−1 bitwise equal (tests/test_gdn.py spec_*).
 constexpr int kGdnRecRows = 16;  // rows per sequence in one spec call (last real token + up to 15 drafts)
-struct GdnRec {  // one sequence, one layer; rows of the last gdn_core_spec call (row t = t-th row of the sequence)
-  float* eg = nullptr;  // [16, 24]       e^g per row and v-head
-  float* dl = nullptr;  // [16, 24, 128]  δ per row, v-head and V row (S row)
-  float* k = nullptr;   // [16, 8, 128]   l2-normalised k per row and k-head (as used in the update)
-  bf16* x = nullptr;    // [16, 5120]     pre-conv q|k|v channels of the row (= qkvz[row, 0:5120]) for the conv state
-};
+// One sequence, one layer; rows of the last gdn_core_spec call (row t = t-th row of the sequence), field after field:
+//   eg [16, 24] e^g per row and v-head · dl [16, 24, 128] δ per row, v-head and V row (S row) · k [16, 8, 128]
+//   l2-normalised k per row and k-head (as used in the update) · x [16, 5120] pre-conv q|k|v channels of the row
+//   (= qkvz[row, 0:5120]) for the conv state.
+using GdnRec = delta::Rec;
 // One record = one 16-B aligned block of gdn_rec_bytes() = 427,520 B (≈ 15.4 MB per sequence slot for 36 layers);
 // gdn_rec_at carves the four arrays out of it (host only, no allocation).
 size_t gdn_rec_bytes();
 GdnRec gdn_rec_at(void* base);
 
-// As gdn_core (base kernel only, never P005), but S and the conv state are only read; recs [B] (device array, like
+// As gdn_core (base kernel only, never P2503), but S and the conv state are only read; recs [B] (device array, like
 // states) receive the rows. Every sequence must have ≤ kGdnRecRows rows (M > B · 16 fails on the host, a longer
 // sequence traps in the kernel with a message).
 void gdn_core_spec(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16* core, GdnState* const* states,
@@ -67,7 +65,7 @@ void gdn_core_spec(const GdnW& w, const bf16* qkvz, const bf16* ba, bf16* core, 
 // Bound by S read + write (36 layers: 108 MiB per sequence).
 void gdn_commit(GdnState* const* states, GdnRec* const* recs, const int* n, int L, int B, cudaStream_t s);
 
-// ---- P020 gdn_fused_commit (patches.def): the commit of a verify step folded into the next verify step -------------
+// ---- P2504 gdn_fused_commit (patches.def): the commit of a verify step folded into the next verify step -------------
 // A verify step leaves its kept rows PENDING (record + n per sequence) instead of launching gdn_commit; the next verify
 // of that sequence applies them on the way. gdn_core_spec_pending = per sequence b: gdn_commit of rows
 // 0 … npend[b]−1 of *pend[b] (the same replay and conv shift, bit for bit), the committed S and conv state written

@@ -13,13 +13,13 @@
 //   k_attn    : per (row, 32-token tile) — tensor-core S = Q·Kᵀ, ·(1/16)·log2e, tile max, P = exp2(S−m) → bf16,
 //               O = P·V (fp32) → normalized partial + LSE (vLLM decode split-K layout: BLOCK_N 32, one tile per split)
 //   k_merge   : per (row, head) — LSE merge in tile order, o → bf16, out = bf16(o·sigmoid(gate))
-// P021 qsa_decode_attn (p021_qsa_decode_attn.cuh) replaces k_attn + k_merge for calls with more work (rows × tiles ≥
+// P2300 qsa_decode_attn (p021_qsa_decode_attn.cuh) replaces k_attn + k_merge for calls with more work (rows × tiles ≥
 //   280 + 6·rows and some sequence with ≥ 2 rows, e.g. MTP verify at long context): one kernel, a 4-CTA cluster per
 //   row (CTA = tile group), partials on chip.
 // Prefill path (M > 64, qsa_prefill.cu): k_pscore (indexer GEMM) → k_select<true> per 1,024-row sub-chunk, then
-//   k_pattn (k_attn's tile math + k_merge's merge per row, on chip). P009 qsa_fast_index (p009_qsa_fast_index.cuh)
+//   k_pattn (k_attn's tile math + k_merge's merge per row, on chip). P2119 qsa_fast_index (p009_qsa_fast_index.cuh)
 //   replaces the indexer part for calls of ≥ 512 rows: per-row threshold from sampled keys, GEMM keeping only scores
-//   ≥ it, exact top-512 over those. P024 qsa_split_select (p024_qsa_split_select.cuh): in TP2 prefill calls each rank
+//   ≥ it, exact top-512 over those. P2120 qsa_split_select (p024_qsa_split_select.cuh): in TP2 prefill calls each rank
 //   selects half the rows (qsa_split_select), the caller all-gathers the compact block lists, qsa_split_attn expands the
 //   other half and runs k_pattn over all rows.
 // Every value a row produces depends only on that row and the caches (fixed reduction orders, no float atomics), so
@@ -661,7 +661,7 @@ __global__ void __launch_bounds__(256) k_merge(const int* sel, const float* __re
   }
 }
 
-#include "kernels/qsa/p021_qsa_decode_attn.cuh"  // P021 qsa_decode_attn: decode attention + merge, one cluster per row
+#include "kernels/qsa/p021_qsa_decode_attn.cuh"  // P2300 qsa_decode_attn: decode attention + merge, one cluster per row
 
 // ---- workspace ---------------------------------------------------------------------------------------------------
 // Rows of a call: q, qi, sel. Decode path (≤ kDecRows rows): fp32 scores + histograms + attention partials + LSE.
@@ -701,7 +701,7 @@ Tier tier_of(int max_pos, cudaStream_t s) {
   return {v > kMaxBlk, (v + 31) / 32};
 }
 
-#include "kernels/qsa/p009_qsa_fast_index.cuh"  // P009 qsa_fast_index: prefill indexer via candidates
+#include "kernels/qsa/p009_qsa_fast_index.cuh"  // P2119 qsa_fast_index: prefill indexer via candidates
 
 void pscore_reserve(int rows) {  // base prefill indexer's score buffer (grow-only)
   if (rows <= g_ws.pscore_rows) return;
@@ -713,11 +713,11 @@ void pscore_reserve(int rows) {  // base prefill indexer's score buffer (grow-on
   g_ws.pscore_rows = rows;
 }
 
-// Prefill indexer over rows [r0, r1) of a call of M rows → their sel rows: P009 for ≥ kP9MinRows rows when on, else
+// Prefill indexer over rows [r0, r1) of a call of M rows → their sel rows: P2119 for ≥ kP9MinRows rows when on, else
 // k_pscore → k_select<true> per kPfRows sub-chunk.
 void prefill_select(const int* pos, const int* seq_start, QsaCache* const* caches, int B, int M, int r0, int r1,
                     int* sel, const Tier& t, cudaStream_t s) {
-  if (r1 - r0 >= kP9MinRows && patch::on(patch::qsa_fast_index)) {  // P009: same selection, candidate scores only
+  if (r1 - r0 >= kP9MinRows && patch::on(patch::qsa_fast_index)) {  // P2119: same selection, candidate scores only
     p9_reserve(M);  // no-op once reserved (a patch switched on in a test)
     p9_indexer(g_ws.qi, pos, seq_start, caches, B, r0, r1, sel, t, s);
     return;
@@ -735,7 +735,7 @@ void prefill_select(const int* pos, const int* seq_start, QsaCache* const* cache
   }
 }
 
-#include "kernels/qsa/p024_qsa_split_select.cuh"  // P024 qsa_split_select: each rank selects half the rows (TP2)
+#include "kernels/qsa/p024_qsa_split_select.cuh"  // P2120 qsa_split_select: each rank selects half the rows (TP2)
 
 // RoPE parameters → table kernel parameters. vLLM _yarn_find_correction_dim / _range in Python doubles (beta_fast 32,
 // beta_slow 1, floor / ceil, clamp to [0, 63]); _yarn_linear_ramp_mask divides by (hi − lo) (+ 0.001 if equal), which
@@ -789,16 +789,16 @@ void qsa_reserve(int M) {
   g_ws.plse = dmalloc<float>(Rd * kMaxTiles * kQH);
   g_ws.hist = dmalloc<int>(Rd * kBins);
   if (M > kDecRows) {
-    if (patch::on(patch::qsa_fast_index)) {  // P009 for calls of ≥ kP9MinRows rows, the base indexer below
+    if (patch::on(patch::qsa_fast_index)) {  // P2119 for calls of ≥ kP9MinRows rows, the base indexer below
       if (M >= kP9MinRows) p9_reserve(M);
       pscore_reserve(std::min(M, kP9MinRows - 1));
     } else {
       pscore_reserve(kPfRows);
     }
-    if (patch::on(patch::qsa_split_select)) p24_reserve(M);  // P024: compact selection rows of a share, both shares
+    if (patch::on(patch::qsa_split_select)) p24_reserve(M);  // P2120: compact selection rows of a share, both shares
   }
   qsa_dev::pattn_init();  // prefill attention
-  p21_init();             // P021 decode attention
+  p21_init();             // P2300 decode attention
   if (g_blk > kMaxBlk) {  // wide-tier selection: up to the window's bitsets in dynamic smem
     const int sm = int(sel_smem((g_blk + 31) / 32));
     CUDA_CHECK(cudaFuncSetAttribute(k_select<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
@@ -896,7 +896,7 @@ void qsa_core(const QsaW& w, const bf16* qkv, const int* pos, bf16* attn, QsaCac
       launch_smem(k_select<false, true>, M, kSelT, sel_smem(t.W), s, pos, g_ws.score, g_ws.hist, sel, 0, g_stride,
                   t.W);
     }
-    if (patch::on(patch::qsa_decode_attn) && !p21_base(M, B, max_pos)) {  // P021: a 4-CTA cluster per row
+    if (patch::on(patch::qsa_decode_attn) && !p21_base(M, B, max_pos)) {  // P2300: a 4-CTA cluster per row
       p21_attn(qsa_dev::PAttnArgs{g_ws.q, qkv, sel, seq_start, caches, B, attn}, M, s);
     } else {
       launch(k_attn, dim3(kMaxTiles, M), kAT, s, AttnArgs{g_ws.q, sel, seq_start, caches, B, g_ws.po, g_ws.plse});

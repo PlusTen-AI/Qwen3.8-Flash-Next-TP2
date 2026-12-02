@@ -105,7 +105,7 @@ __device__ __forceinline__ float hc_norm1(float x, float r, float g) {
 __global__ void __launch_bounds__(320) k_combine(bf16* X, const bf16* bo, const bf16* inj, float* rrms) {
   __shared__ float red[10];
   pdl_launch();
-  pdl_wait();  // P015: launched early behind the all-reduce that produced bo (no-op without PDL)
+  pdl_wait();  // P2416: launched early behind the all-reduce that produced bo (no-op without PDL)
   const int s = blockIdx.x, m = blockIdx.y, t = threadIdx.x;
   uint4* xp = reinterpret_cast<uint4*>(X + size_t(m) * D + s * H) + t;
   float x[8];
@@ -479,7 +479,7 @@ __global__ void __launch_bounds__(256) k_ple_conv(bf16* X, const bf16* gated, co
 }
 
 #include "kernels/hc/hc_prefill.cuh"  // large-M kernels (namespace pre)
-#include "kernels/hc/p003_hc_fused_prefill.cuh"  // P003: large-M module, combine fused into down (namespace p3)
+#include "kernels/hc/p003_hc_fused_prefill.cuh"  // P2414: large-M module, combine fused into down (namespace p3)
 
 // ---- host helpers ---------------------------------------------------------------------------------------------
 template <class... P, class... A>
@@ -556,7 +556,7 @@ std::vector<uint16_t> pack_tiles(int tiles, int K, const std::function<const uin
     default: F(8); break;    \
   }
 
-#include "kernels/hc/p012_hc_pack12.cuh"  // P012: decode kernels on a 12-bit copy of the weights (namespace p12)
+#include "kernels/hc/p012_hc_pack12.cuh"  // P2415: decode kernels on a 12-bit copy of the weights (namespace p12)
 
 }  // namespace
 
@@ -610,7 +610,7 @@ HcW hc_upload(const Weights& W, const std::string& prefix, bool inject) {
     });
     w.up = to_dev<uint8_t>(t.data(), t.size() * 2);
   }
-  if (patch::on(patch::hc_pack12))  // P012: 12-bit copy for the decode kernels, checked against w.down / w.up
+  if (patch::on(patch::hc_pack12))  // P2415: 12-bit copy for the decode kernels, checked against w.down / w.up
     w.pk = p12::pack(reinterpret_cast<const uint16_t*>(dn.data()), reinterpret_cast<const uint16_t*>(up.data()), td, tu,
                      w.down, w.up);
   return w;
@@ -659,11 +659,11 @@ void hc_combine_mix(const HcW& w, bf16* X, const bf16* bo, const bf16* inj_prev,
     CUDA_CHECK(cudaGetLastError());
     return;
   }
-  const bool pk = w.pk && patch::on(patch::hc_pack12);  // P012: down / up read the 12-bit copy
+  const bool pk = w.pk && patch::on(patch::hc_pack12);  // P2415: down / up read the 12-bit copy
   for (int m0 = 0; m0 < M; m0 += kChunkM) {
     const int mc = std::min(kChunkM, M - m0), nt = cdiv(mc, 8);
     bf16* x = X + size_t(m0) * D;
-    // P015 hc_after_ar_pdl: K1 as a programmatic dependent — behind an RDMA all-reduce (which lets dependents launch
+    // P2416 hc_after_ar_pdl: K1 as a programmatic dependent — behind an RDMA all-reduce (which lets dependents launch
     // at its start) K1 waits in place and K2 already streams its weights into L2 while the GPU idles on the network
     launch(k_combine, dim3(kStreams, mc), dim3(320), 0, s, patch::on(patch::hc_after_ar_pdl), x,
            bo ? bo + size_t(m0) * H : nullptr, bo && inj_prev ? inj_prev + m0 * kStreams : nullptr, g_ws.rrms);

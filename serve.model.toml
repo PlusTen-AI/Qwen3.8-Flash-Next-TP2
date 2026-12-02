@@ -68,3 +68,5 @@ cache_mb = 256          # embeddings of recent files (a picture sent again skips
 # 0.1.7's keys (serve.local.toml, the environment Q38_SERVER_DRAFT_DEPTH / Q38_SERVER_KV_POOL, --set)
 "server.draft_depth" = "decode.drafts"
 "server.kv_pool" = "patches.kv_pool"
+# earlier patch names (engine/src/model/patches.def PLUS_PATCH_ALIAS)
+"patches.route_fast" = "patches.route_cta48"

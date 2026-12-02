@@ -227,7 +227,7 @@ __global__ void __launch_bounds__(kThreads) k_ll(Args a) {
   // where they did before: at this call's start)
   if (a.pdl) asm volatile("griddepcontrol.wait;" ::: "memory");
   // let a programmatic dependent launch now: it waits for this grid's completion (griddepcontrol.wait) before reading
-  // the result, but can stream its own weights while this one waits on the network (P015; no effect otherwise)
+  // the result, but can stream its own weights while this one waits on the network (P2416; no effect otherwise)
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   __shared__ unsigned long long s_seq;
   if (threadIdx.x == 0) s_seq = a.ctl->seq + 1;
@@ -291,7 +291,7 @@ __global__ void __launch_bounds__(kThreads) k_ll(Args a) {
 __global__ void __launch_bounds__(kThreads) k_fused(Args a) {
   if (a.pdl) asm volatile("griddepcontrol.wait;" ::: "memory");  // P380 (as k_ll)
   // let a programmatic dependent launch now: it waits for this grid's completion (griddepcontrol.wait) before reading
-  // the result, but can stream its own weights while this one waits on the network (P015; no effect otherwise)
+  // the result, but can stream its own weights while this one waits on the network (P2416; no effect otherwise)
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   __shared__ unsigned long long s_seq;
   if (threadIdx.x == 0) s_seq = a.ctl->seq + 1;

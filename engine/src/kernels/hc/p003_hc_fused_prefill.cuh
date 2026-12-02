@@ -1,4 +1,4 @@
-// p003_hc_fused_prefill.cuh — P003 hc_fused_prefill (patches.def): the large-M HC module in two kernels instead of
+// p003_hc_fused_prefill.cuh — P2414 hc_fused_prefill (patches.def): the large-M HC module in two kernels instead of
 // three. Included by hc.cu inside its anonymous namespace after hc_prefill.cuh (uses pre::cpz / cp_commit / cp_wait /
 // ldsm4 / kUb* and the hc.cu helpers). hc_combine_mix runs it when patch::on(hc_fused_prefill) and M ≥ kHcBigRows;
 // otherwise the base path (K1 combine → pre::k_down → pre::k_up) runs unchanged.
@@ -561,7 +561,7 @@ void init_once() {
   at[0].val.clusterDim.x = 3, at[0].val.clusterDim.y = 1, at[0].val.clusterDim.z = 1;
   cfg.attrs = at, cfg.numAttrs = 1;
   CUDA_CHECK(cudaOccupancyMaxActiveClusters(&g_maxc, k_fused<true, true>, &cfg));
-  if (g_maxc < 1) qlog::fail("hc", "P003: cannot launch a 3-CTA cluster");
+  if (g_maxc < 1) qlog::fail("hc", "P2414: cannot launch a 3-CTA cluster");
 }
 
 template <bool INJ, bool COMB>

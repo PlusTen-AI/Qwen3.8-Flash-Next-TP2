@@ -74,21 +74,21 @@ torch::Tensor combine_mix(const std::string& key, torch::Tensor X, c10::optional
   return l;
 }
 
-// P003 hc_fused_prefill on/off inside this process (base vs patch comparisons); returns the previous state
+// P2414 hc_fused_prefill on/off inside this process (base vs patch comparisons); returns the previous state
 bool p003(bool on) {
   const bool was = q38::patch::on(q38::patch::hc_fused_prefill);
   q38::patch::set(q38::patch::hc_fused_prefill, on);
   return was;
 }
 
-// P012 hc_pack12 on/off (decode kernels on the packed copy; modules uploaded while it was on keep their copy)
+// P2415 hc_pack12 on/off (decode kernels on the packed copy; modules uploaded while it was on keep their copy)
 bool p012(bool on) {
   const bool was = q38::patch::on(q38::patch::hc_pack12);
   q38::patch::set(q38::patch::hc_pack12, on);
   return was;
 }
 
-// P012: the module uploaded with the patch on (key prefix + "#p12": always has the packed copy, whatever the switch)
+// P2415: the module uploaded with the patch on (key prefix + "#p12": always has the packed copy, whatever the switch)
 std::string hc_load_packed(const std::string& prefix, bool inject) {
   const std::string key = prefix + "#p12";
   if (!HC.count(key)) {
@@ -99,7 +99,7 @@ std::string hc_load_packed(const std::string& prefix, bool inject) {
   return key;
 }
 
-// P012: copy of the module's packed device block (uint8, empty if the module has none)
+// P2415: copy of the module's packed device block (uint8, empty if the module has none)
 torch::Tensor pack_blob(const std::string& key) {
   const auto& w = HC.at(key);
   const size_t n = q38::hc_pack_bytes(w);

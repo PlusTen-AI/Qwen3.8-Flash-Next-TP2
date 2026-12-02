@@ -18,7 +18,7 @@ constexpr int kSelW = kSelCols + 1;                                   // + count
 constexpr int kTileN = 32;                                            // tokens per attention tile
 constexpr int kMaxTiles = (kSelCols + kTileN - 1) / kTileN;           // 65
 // Selection tiers: calls that see ≤ kMaxBlk blocks (positions < 262,144) run the base tier: the 256K-era code (stride
-// kMaxBlk, static smem bitsets, 16-bit P009 candidate blocks); larger calls the wide tier (runtime stride and bitset
+// kMaxBlk, static smem bitsets, 16-bit P2119 candidate blocks); larger calls the wide tier (runtime stride and bitset
 // words, dynamic smem, 32-bit candidate blocks) up to kMaxBlkW blocks. Same operations in both ⇒ same bits.
 constexpr int kMaxBlk = kQsaOrigPos / kIdxRatio;                      // 65,536: base tier score row stride
 constexpr int kMaxBlkW = kQsaMaxPos / kIdxRatio;                      // 262,144: wide tier limit

@@ -1,9 +1,9 @@
-// p009_qsa_fast_index.cuh — P009 qsa_fast_index (patches.def): prefill indexer without the fp32 score round trip.
+// p009_qsa_fast_index.cuh — P2119 qsa_fast_index (patches.def): prefill indexer without the fp32 score round trip.
 // Included by qsa.cu inside its anonymous namespace (qsa_dev's idx_* chain, score bins and constants).
 //
 // Base prefill indexer: k_pscore writes every score of 1,024 rows (fp32, up to 256 MB) and every 16-row tile reads all
 // keys from L2; k_select<true> reads each row's scores twice. At 128K that is 1 GB written + 1 GB read per 8,192-row
-// call. P009 (prefill calls of ≥ kP9MinRows rows; smaller ones keep the base indexer, which spreads them over more
+// call. P2119 (prefill calls of ≥ kP9MinRows rows; smaller ones keep the base indexer, which spreads them over more
 // CTAs) computes the same scores and the same exact top-512, but only keeps the scores that can be selected:
 //   k_tau    : per row a threshold τ ≤ its 512th score with high probability: the scores of ≤ 1,024 evenly spaced
 //              sample keys, τ = the k-th largest (bf16-truncated) with k = kP9Target·samples/visible (~1,280 keys
@@ -44,7 +44,7 @@ constexpr int kP9Cand = 1024;             // threshold-bin candidates ranked dir
 constexpr int kP9Sub = 8192;              // rows per k_tau/k_cscore/k_cselect round (candidate buffer)
 constexpr uint32_t kP9None = 0xffffffffu; // τ of a row without candidates (above every score's bits)
 constexpr int kP9MinRows = 512;           // smaller prefill calls keep the base indexer (more CTAs: faster there)
-static_assert(kP9E % kP9SK == 0 && 2 * kP9Cand >= kMaxBlk / 32, "P009 sizes");  // base tier: eq fits the union
+static_assert(kP9E % kP9SK == 0 && 2 * kP9Cand >= kMaxBlk / 32, "P2119 sizes");  // base tier: eq fits the union
 
 struct P9Args {
   const bf16* qi;
@@ -346,7 +346,7 @@ struct P9SelW {
 constexpr int kP9U = int(sizeof(P9SelW::u) / 4);  // union words (2,048)
 __host__ __device__ constexpr int p9_region(int W) { return W > kP9U ? W : kP9U; }
 size_t p9_sel_smem(int W) { return offsetof(P9SelW, u) + sizeof(uint32_t) * size_t(p9_region(W) + W); }
-static_assert(offsetof(P9SelW, u) + 8 * (kMaxBlkW / 32) <= 99 * 1024, "wide P009 selection smem ≤ 99 KB");
+static_assert(offsetof(P9SelW, u) + 8 * (kMaxBlkW / 32) <= 99 * 1024, "wide P2119 selection smem ≤ 99 KB");
 
 template <int T>
 __device__ int p9_scan(int v, int* sh) {  // exclusive block scan over T threads
@@ -679,7 +679,7 @@ void p9_cscore(const P9Args& a, cudaStream_t s) {
   CUDA_CHECK(cudaLaunchKernelEx(&cfg, k_cscore<kWide>, a));
 }
 
-// Rows [r0, r1) of the call (P024: one rank's share; else all rows).
+// Rows [r0, r1) of the call (P2120: one rank's share; else all rows).
 void p9_indexer(const bf16* qi, const int* pos, const int* seq_start, QsaCache* const* caches, int B, int r0, int r1,
                 int* sel, const Tier& t, cudaStream_t s) {
   P9Args a{qi, pos, seq_start, caches, B, 0, 0, 1, g_p9.tau, g_p9.cs, g_p9.cj, g_p9.cnt, g_p9.fb, g_p9.scratch, sel,

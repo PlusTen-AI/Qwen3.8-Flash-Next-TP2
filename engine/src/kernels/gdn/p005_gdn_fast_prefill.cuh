@@ -1,8 +1,9 @@
-// p005_gdn_fast_prefill.cuh — P005 gdn_fast_prefill (patches.def): warp-specialised variant of gdn_core_kernel for
-// long sequences. Included by gdn.cu inside its anonymous namespace (uses its constants and helpers).
+// p005_gdn_fast_prefill.cuh — P2503 gdn_fast_prefill (patches.def): warp-specialised variant of the plain decode kernel
+// (the delta-rule library's dec_kernel with GdnPolicy, kernels/delta/delta.cuh) for long sequences. Included by gdn.cu
+// inside its anonymous namespace (uses its constants and the library helpers it imports).
 //
 // Same grid (8 k-heads × 3·NC, B), cluster (3 v-heads × NC = 2 V-halves of 64 rows), same per-element arithmetic and
-// reduction orders as gdn_core_kernel → core, o, S and conv state are bit-identical. Only the schedule changes:
+// reduction orders as that kernel → core, o, S and conv state are bit-identical. Only the schedule changes:
 //   • Recurrence warps hold S [64,128] fp32 in registers and run the delta rule token after token; they meet the
 //     producer warps only at chunk boundaries (named barriers), never the cluster.
 //   • Producer warps run one chunk ahead and one behind: cp.async of the raw rows two chunks ahead, conv1d +
@@ -19,7 +20,7 @@ constexpr int kP5RW = 4, kP5PW = 8;                         // recurrence | prod
 constexpr int kP5Rec = 32 * kP5RW, kP5Prod = 32 * kP5PW, kP5Threads = kP5Rec + kP5Prod;
 constexpr int kP5R = 128 / kNC, kP5CH = 256 + kP5R, kP5RM = kP5R / (8 * kP5RW);  // rows per lane
 constexpr int kP5G = kTC * kP5CH / (5 * kP5Prod);           // conv: tokens per item (5 items per producer thread)
-static_assert(kNC == 2 && kP5RM * 8 * kP5RW == kP5R && kTC % kP5G == 0 && kTC % kP5PW == 0, "P005 split");
+static_assert(kNC == 2 && kP5RM * 8 * kP5RW == kP5R && kTC % kP5G == 0 && kTC % kP5PW == 0, "P2503 split");
 // named barriers (0 = __syncthreads, unused after the role split)
 constexpr int kBarFull = 1;   // +stage: producer → recurrence (stage inputs ready, os[stage] free)
 constexpr int kBarDone = 3;   // +stage: recurrence → producer (chunk done: os[stage] filled, inputs consumed)

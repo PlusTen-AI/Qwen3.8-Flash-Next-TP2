@@ -1,9 +1,9 @@
-// p024_qsa_split_select.cuh — P024 qsa_split_select (patches.def): TP2 prefill calls, each rank selects half the rows.
-// Included by qsa.cu inside its anonymous namespace (after P009: the workspace, Tier, the prefill indexer).
+// p024_qsa_split_select.cuh — P2120 qsa_split_select (patches.def): TP2 prefill calls, each rank selects half the rows.
+// Included by qsa.cu inside its anonymous namespace (after P2119: the workspace, Tier, the prefill indexer).
 //
 // The indexer's inputs are replicated on both ranks (indexer q and keys from the replicated index_qk_proj columns, the
 // same compressed keys), so without the patch both ranks compute the same selection for every row. With it,
-// qsa_split_select runs k_prepare over all rows and the prefill indexer (P009 or base, unchanged) over this rank's
+// qsa_split_select runs k_prepare over all rows and the prefill indexer (P2119 or base, unchanged) over this rank's
 // share only — rank 0 rows [0, M/2), rank 1 rows [M/2, M) — and k_p24_pack writes those rows' selected blocks compactly:
 // 512 per row, ascending (block = token column 4k / 4; 16-bit when the call sees ≤ kMaxBlk blocks, else 32-bit).
 // The caller all-gathers the compact rows (model.cc: NCCL on the compute stream, a copy; on a side stream under the

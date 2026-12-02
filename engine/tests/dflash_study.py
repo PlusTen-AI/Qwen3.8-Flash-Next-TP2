@@ -3,7 +3,7 @@ tools/tp2.sh). Each prompt: a trajectory sampled from the target (plain decoding
 position P (the target has run through P; x_{P+1} is the next emitted token, the round's anchor), each drafter makes
 its drafts exactly as in serving — sampled from its own q — and the target verifies them (Engine::verify on
 [x_{P+1}, d_1, …], then commit: 0 rows, or 1 row = x_{P+1} for the last verify, which advances the replay):
-  MTP      k sampled drafts from the head chain; q = the engine's truncated draft distribution (P006 NVFP4 lm_head copy)
+  MTP      k sampled drafts from the head chain; q = the engine's truncated draft distribution (P801 NVFP4 lm_head copy)
   DFlash2  block b: b − 1 drafts from engine/tests/dflash2_ref.py (sampled lattice walk, q over 16 candidates)
 For drafts d with q_i(d_i) and the verified, prefix-conditioned target p̃_i(d_i) (truncated as the server does), the
 chance that the first i drafts are all accepted is Π_{j≤i} min(1, p̃_j(d_j) / q_j(d_j)); averaged over positions this

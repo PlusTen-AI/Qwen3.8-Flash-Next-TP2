@@ -9,11 +9,11 @@ rounding points.
 Rank 1 is computed on this node with rank-1 weights (second Weights) and rank 1's golden inputs.
 large_*: the large-M path (64 < M ≤ 8192): bitwise against the decode path row by row, golden prefill rows embedded in an
 M=2048 call (both ranks), timing at M=512/2048/8192.
-p014_*: P014 moe_scale4 (4-bit copy of the routed scales in the decode path): decode == expanded bytes for every expert
+p014_*: P1200 moe_scale4 (4-bit copy of the routed scales in the decode path): decode == expanded bytes for every expert
 of this rank, on == off bitwise with real and forced-exception scales, timing on vs off.
-p017_*: P017 router_pack12 (12-bit copy of the bf16 router in the decode path): decode == bf16 bits for every router of
-this rank, on == off bitwise with the real and forced-exception routers (P014 on and off), timing on vs off.
-p022_*: P022 route_fast (k_route22: one barrier stage, faster routing tail): on == off bitwise — outputs, plan, sig, xf —
+p017_*: P2605 router_pack12 (12-bit copy of the bf16 router in the decode path): decode == bf16 bits for every router of
+this rank, on == off bitwise with the real and forced-exception routers (P1200 on and off), timing on vs off.
+p022_*: P2606 route_cta48 (k_route22: one barrier stage, faster routing tail): on == off bitwise — outputs, plan, sig, xf —
 for every layer of this rank + MTP, forced ties / degenerate routers, batch invariance with the patch on, timing."""
 import os
 import time
@@ -473,8 +473,8 @@ def test_large_perf(ctx):
     return {"ok": True, "msg": " | ".join(msg) + " · layers 0/23/47"}
 
 
-# ---- P010 moe_down_tune (p010_moe_down_tune.cuh: routed down + shared down/combine, same bits) ---------------------------
-P010 = 10
+# ---- P2714 moe_down_tune (p010_moe_down_tune.cuh: routed down + shared down/combine, same bits) ---------------------------
+P2714 = 2714
 
 
 def _p010_x(ctx, li):
@@ -487,11 +487,11 @@ def _p010_x(ctx, li):
 
 
 def test_large_p010(ctx):
-    """P010 moe_down_tune: large path with the patch on == off, bitwise, all outputs (M=8192 rows of test_large_bitwise and
+    """P2714 moe_down_tune: large path with the patch on == off, bitwise, all outputs (M=8192 rows of test_large_bitwise and
     slices 2048/2048/1000/777/65 of it, layers 0/47, rerun); stage µs off vs on (rank 0, _synth rows, M = Q38_MOE_PERF_M,
     layers 0/23/47, best of 7 alternating calls)."""
     m = _st(ctx)
-    was = m.patch_on(P010)
+    was = m.patch_on(P2714)
     bad, n, lines, gain = [], 0, [], {}
     try:
         for li in (0, 47):
@@ -499,9 +499,9 @@ def test_large_p010(ctx):
             X = _p010_x(ctx, li)
             for r0, mm in ((0, 8192), (0, 2048), (6144, 2048), (7000, 1000), (4000, 777), (100, 65)):
                 x = X[r0:r0 + mm].contiguous()
-                m.patch_set(P010, False)
+                m.patch_set(P2714, False)
                 ref = m.forward(h, x)
-                m.patch_set(P010, True)
+                m.patch_set(P2714, True)
                 got, again = m.forward(h, x), m.forward(h, x)
                 n += 1
                 for k in range(8):
@@ -517,7 +517,7 @@ def test_large_p010(ctx):
                 best = {}
                 for _ in range(7):
                     for on in (False, True):
-                        m.patch_set(P010, on)
+                        m.patch_set(P2714, on)
                         ms = m.prof(h, X)
                         best[on] = ms if on not in best else [min(a, b) for a, b in zip(best[on], ms)]
                 f, o = best[False], best[True]
@@ -525,15 +525,15 @@ def test_large_p010(ctx):
                 lines.append(f"layer {li} M={M}: routed down + shared up {f[5] * 1e3:.0f} → {o[5] * 1e3:.0f} µs · shared down + "
                              f"combine {f[6] * 1e3:.0f} → {o[6] * 1e3:.0f} µs · MoE call {sum(f) * 1e3:.0f} → {sum(o) * 1e3:.0f} µs")
     finally:
-        m.patch_set(P010, was)
+        m.patch_set(P2714, was)
     ctx.detail("\n".join(["== moe.large_p010 (off → on)"] + lines + bad))
     g = " · ".join(f"M={M} −{min(v):.0f}…{max(v):.0f} µs" for M, v in gain.items())
     return {"ok": not bad, "msg": (f"on == off bitwise ({n} calls, 8 outputs, rerun)" if not bad else "differs: " + " ".join(bad[:6]))
             + f" · routed down + shared down/combine: {g} (layers 0/23/47)"}
 
 
-# ---- P014 moe_scale4 (p014_moe_scale4.cuh: decode kernel reads the routed scales from a 4-bit copy, same bits) ---------
-P014 = 14
+# ---- P1200 moe_scale4 (p014_moe_scale4.cuh: decode kernel reads the routed scales from a 4-bit copy, same bits) ---------
+P1200 = 1200
 P14_MS = (1, 2, 4, 5, 8, 16, 20, 33, 64)
 SC4 = 88320          # 4-bit records per expert (expanded scales: 153,600 B)
 SCALES = 153600
@@ -542,12 +542,12 @@ SCALES = 153600
 def _upload14(ctx, rank, li=None):
     """upload with the patch on (the 4-bit copy is built only then), whatever the run's default"""
     m = _st(ctx)
-    was = m.patch_on(P014)
-    m.patch_set(P014, True)
+    was = m.patch_on(P1200)
+    m.patch_set(P1200, True)
     try:
         return m.upload(rank, li) if li is not None else m.upload_mtp(rank)
     finally:
-        m.patch_set(P014, was)
+        m.patch_set(P1200, was)
 
 
 def _h14(ctx, rank, li):
@@ -571,14 +571,14 @@ def _same(a, b):
 
 def _onoff(m, h, x, bad, tag):
     """forward with the patch off, on, on again: all 8 outputs bitwise"""
-    was = m.patch_on(P014)
+    was = m.patch_on(P1200)
     try:
-        m.patch_set(P014, False)
+        m.patch_set(P1200, False)
         ref = m.forward(h, x)
-        m.patch_set(P014, True)
+        m.patch_set(P1200, True)
         got, again = m.forward(h, x), m.forward(h, x)
     finally:
-        m.patch_set(P014, was)
+        m.patch_set(P1200, was)
     for k in range(8):
         if not (_same(ref[k], got[k]) and _same(got[k], again[k])):
             bad.append(f"{tag} out{k}")
@@ -587,7 +587,7 @@ def _onoff(m, h, x, bad, tag):
 
 
 def test_p014_roundtrip(ctx):
-    """P014: every routed expert's 4-bit scales decoded on the device by the kernel's decode (escaped rows: plain bytes)
+    """P1200: every routed expert's 4-bit scales decoded on the device by the kernel's decode (escaped rows: plain bytes)
     == the expanded e4m3 bytes, all 48 layers × 512 experts of this rank + the MTP layer's experts; upload statistics."""
     m = _st(ctx)
     tot = [0] * 5
@@ -625,7 +625,7 @@ def _p14_rows(ctx, rank, li, M, k):
 
 
 def test_p014_bitwise(ctx):
-    """P014 on == off, bitwise, all 8 outputs (+ rerun on), decode path with real routing: M = 1, 2, 4, 5, 8, 16, 20, 33, 64
+    """P1200 on == off, bitwise, all 8 outputs (+ rerun on), decode path with real routing: M = 1, 2, 4, 5, 8, 16, 20, 33, 64
     from golden MoE inputs (prefill kept rows + decode rows), layers LAYERS × both ranks' weights; with the patch on,
     rows of an M=64 call == the same rows alone (M=1) and in M=5/20/33 slices."""
     m = _st(ctx)
@@ -638,8 +638,8 @@ def test_p014_bitwise(ctx):
                     _onoff(m, h, _p14_rows(ctx, r, li, M, k), bad, f"r{r} l{li} M{M}.{k}")
                     n += 1
             x = _p14_rows(ctx, r, li, 64, 0)
-            was = m.patch_on(P014)
-            m.patch_set(P014, True)
+            was = m.patch_on(P1200)
+            m.patch_set(P1200, True)
             try:
                 full = m.forward(h, x)
                 for i in (0, 1, 31, 63):
@@ -651,7 +651,7 @@ def test_p014_bitwise(ctx):
                     if not _same(part[0], full[0][a:b]):
                         bad.append(f"r{r} l{li} rows {a}:{b}")
             finally:
-                m.patch_set(P014, was)
+                m.patch_set(P1200, was)
     return {"ok": not bad, "msg": (f"on == off bitwise ({n} calls × 8 outputs, rerun; M {','.join(map(str, P14_MS))}; "
                                    f"layers {LAYERS} × ranks 0/1) · on: M=1/5/20/33 rows == M=64 rows"
                                    if not bad else "differs: " + " ".join(bad[:8]))}
@@ -711,7 +711,7 @@ def _force(gen, t, mode):
 
 
 def test_p014_forced(ctx):
-    """P014 with forced exceptions: layer 0 (this rank), every expert the test rows route to gets synthetic scales (_force:
+    """P1200 with forced exceptions: layer 0 (this rank), every expert the test rows route to gets synthetic scales (_force:
     0…8 exceptions per item, row escapes up to whole items, window edges, zero scales, the 0xFFFE entry), written to the
     block and rebuilt (host check of every row): device decode == expanded bytes for all 512 experts; on == off bitwise
     at M = 1, 2, 4, 5, 8, 16, 20, 33, 64, all 8 outputs (NaN-safe), rerun."""
@@ -750,7 +750,7 @@ def test_p014_forced(ctx):
 
 
 def test_p014_perf(ctx):
-    """P014: µs per call off vs on (CUDA graph, 4 layers per graph as test_perf, same inputs → same experts), best of 5
+    """P1200: µs per call off vs on (CUDA graph, 4 layers per graph as test_perf, same inputs → same experts), best of 5
     alternating rounds; GB/s of the useful bytes (router + shared + experts × 1,382,400) and of the bytes read on."""
     m = _st(ctx)
     dec, pre = _steps(ctx)
@@ -767,7 +767,7 @@ def test_p014_perf(ctx):
         20: lambda li: torch.cat([rows(dec[i:i + 4], li) for i in (0, 15, 31, 46, 60)]),
         64: lambda li: _in(ctx, 0, max(pre, key=lambda s: ctx.golden.steps[s]["num_tokens"]), li)[-64:].contiguous(),
     }
-    was = m.patch_on(P014)
+    was = m.patch_on(P1200)
     lines, short = [], []
     try:
         for M, mk in cases.items():
@@ -776,7 +776,7 @@ def test_p014_perf(ctx):
             best = {}
             for _ in range(5):
                 for on in (False, True):
-                    m.patch_set(P014, on)
+                    m.patch_set(P1200, on)
                     t = m.bench(hs, vs, 20, 5) / len(hs)
                     best[on] = min(best.get(on, 1e30), t)
             ex = sum(us) / len(us)
@@ -787,13 +787,13 @@ def test_p014_perf(ctx):
                          f"{read / o / 1e3:.0f} GB/s read) · {(o / f - 1) * 100:+.1f}% · experts {ex:.1f}")
             short.append(f"M={M} {f:.1f}→{o:.1f} ({(o / f - 1) * 100:+.1f}%)")
     finally:
-        m.patch_set(P014, was)
+        m.patch_set(P1200, was)
     ctx.detail("\n".join(["== moe.p014_perf (off → on, µs per layer call)"] + lines))
     return {"ok": True, "msg": "µs " + " · ".join(short)}
 
 
-# ---- P017 router_pack12 (p017_router_pack12.cuh: k_route reads a 12-bit copy of the bf16 router, same bits) ------------
-P017 = 17
+# ---- P2605 router_pack12 (p017_router_pack12.cuh: k_route reads a 12-bit copy of the bf16 router, same bits) ------------
+P2605 = 2605
 ROUTER = 2621440      # bf16 router bytes per layer
 ROUTER12 = 1991168    # its 12-bit copy: 32 × 160 × 384 B blocks + 512 B bases + 768 × 8 × 4 B slots
 
@@ -806,16 +806,16 @@ def _router_bits(ctx, name):
 
 
 def _upload17(ctx, rank, li=None):
-    """upload with P014 and P017 on (both copies are built only then), whatever the run's default"""
+    """upload with P1200 and P2605 on (both copies are built only then), whatever the run's default"""
     m = _st(ctx)
-    was = (m.patch_on(P014), m.patch_on(P017))
-    m.patch_set(P014, True)
-    m.patch_set(P017, True)
+    was = (m.patch_on(P1200), m.patch_on(P2605))
+    m.patch_set(P1200, True)
+    m.patch_set(P2605, True)
     try:
         return m.upload(rank, li) if li is not None else m.upload_mtp(rank)
     finally:
-        m.patch_set(P014, was[0])
-        m.patch_set(P017, was[1])
+        m.patch_set(P1200, was[0])
+        m.patch_set(P2605, was[1])
 
 
 def _h17(ctx, rank, li):
@@ -829,15 +829,15 @@ def _h17(ctx, rank, li):
 
 
 def _onoff17(m, h, x, bad, tag):
-    """forward with P017 off, on, on again (P014 as the caller set it): all 8 outputs bitwise (NaN-safe)"""
-    was = m.patch_on(P017)
+    """forward with P2605 off, on, on again (P1200 as the caller set it): all 8 outputs bitwise (NaN-safe)"""
+    was = m.patch_on(P2605)
     try:
-        m.patch_set(P017, False)
+        m.patch_set(P2605, False)
         ref = m.forward(h, x)
-        m.patch_set(P017, True)
+        m.patch_set(P2605, True)
         got, again = m.forward(h, x), m.forward(h, x)
     finally:
-        m.patch_set(P017, was)
+        m.patch_set(P2605, was)
     for k in range(8):
         if not (_same(ref[k], got[k]) and _same(got[k], again[k])):
             bad.append(f"{tag} out{k}")
@@ -851,7 +851,7 @@ def _p17_stats(v):
 
 
 def test_p017_roundtrip(ctx):
-    """P017: every router tensor of this rank (48 layers + MTP) → 12-bit copy (every value checked on the host by the
+    """P2605: every router tensor of this rank (48 layers + MTP) → 12-bit copy (every value checked on the host by the
     builder) → decoded on the device by k_route's load/decode (escaped spans: the bf16 fragments) == the bf16 bits;
     and the copies moe_upload built for layers 0/47 and the MTP layer decode to the checkpoint's bits."""
     m = _st(ctx)
@@ -887,24 +887,24 @@ def test_p017_roundtrip(ctx):
 
 
 def test_p017_bitwise(ctx):
-    """P017 on == off, bitwise, all 8 outputs (+ rerun on), decode path with real routing: M = 1, 2, 4, 5, 8, 16, 20, 33, 64
-    from golden MoE inputs (two windows below 64), layers LAYERS × ranks 0/1 weights, with P014 on and with P014 off;
+    """P2605 on == off, bitwise, all 8 outputs (+ rerun on), decode path with real routing: M = 1, 2, 4, 5, 8, 16, 20, 33, 64
+    from golden MoE inputs (two windows below 64), layers LAYERS × ranks 0/1 weights, with P1200 on and with P1200 off;
     with both on, rows of an M=64 call == the same rows alone (M=1) and in M=5/20/33 slices."""
     m = _st(ctx)
     bad, n = [], 0
-    was = (m.patch_on(P014), m.patch_on(P017))
+    was = (m.patch_on(P1200), m.patch_on(P2605))
     try:
         for r in (0, 1):
             for li in LAYERS:
                 h = _h17(ctx, r, li)
                 for p14 in (True, False):
-                    m.patch_set(P014, p14)
+                    m.patch_set(P1200, p14)
                     for M in P14_MS:
                         for k in range(2 if M < 64 else 1):
                             _onoff17(m, h, _p14_rows(ctx, r, li, M, k), bad, f"r{r} l{li} p14={int(p14)} M{M}.{k}")
                             n += 1
-                m.patch_set(P014, True)
-                m.patch_set(P017, True)
+                m.patch_set(P1200, True)
+                m.patch_set(P2605, True)
                 x = _p14_rows(ctx, r, li, 64, 0)
                 full = m.forward(h, x)
                 for i in (0, 1, 31, 63):
@@ -915,12 +915,12 @@ def test_p017_bitwise(ctx):
                     part = m.forward(h, x[a:b].contiguous())
                     if not _same(part[0], full[0][a:b]):
                         bad.append(f"r{r} l{li} rows {a}:{b}")
-                m.patch_set(P017, was[1])
+                m.patch_set(P2605, was[1])
     finally:
-        m.patch_set(P014, was[0])
-        m.patch_set(P017, was[1])
+        m.patch_set(P1200, was[0])
+        m.patch_set(P2605, was[1])
     return {"ok": not bad, "msg": (f"on == off bitwise ({n} calls × 8 outputs, rerun; M {','.join(map(str, P14_MS))}; "
-                                   f"layers {LAYERS} × ranks 0/1 × P014 on/off) · on: M=1/5/20/33 rows == M=64 rows"
+                                   f"layers {LAYERS} × ranks 0/1 × P1200 on/off) · on: M=1/5/20/33 rows == M=64 rows"
                                    if not bad else "differs: " + " ".join(bad[:8]))}
 
 
@@ -972,16 +972,16 @@ def _force17(gen, w, mode):
 
 
 def test_p017_forced(ctx):
-    """P017 with forced exceptions (_force17) in layer 0's router (rank's upload): mode 0 (finite: 0…10 per span, escaped
+    """P2605 with forced exceptions (_force17) in layer 0's router (rank's upload): mode 0 (finite: 0…10 per span, escaped
     spans, whole-row exceptions, zero / tiny rows, window edges) and mode 1 (+ ±inf / NaN rows): set (fragments + copy
     rebuilt, host-checked) → device decode == bits; on == off bitwise at M = 1 … 64 (golden rows), all 8 outputs
-    (NaN-safe), rerun, P014 on."""
+    (NaN-safe), rerun, P1200 on."""
     m = _st(ctx)
     h = _upload17(ctx, ctx.rank, 0)
     bad, n, lines = [], 0, []
-    was = m.patch_on(P014)
+    was = m.patch_on(P1200)
     try:
-        m.patch_set(P014, True)
+        m.patch_set(P1200, True)
         w0 = _router_bits(ctx, f"{CK}.0.mlp.gate.weight")
         gen = torch.Generator()
         gen.manual_seed(17)
@@ -999,7 +999,7 @@ def test_p017_forced(ctx):
                     n += 1
             lines.append(f"mode {mode}: " + _p17_stats(v) + f" · decode {nb} values differ")
     finally:
-        m.patch_set(P014, was)
+        m.patch_set(P1200, was)
         m.free(h)
     ctx.detail("\n".join(["== moe.p017_forced"] + lines + bad))
     return {"ok": not bad, "msg": (" | ".join(lines) + f" · on == off bitwise ({n} calls × 8 outputs)" if not bad
@@ -1007,8 +1007,8 @@ def test_p017_forced(ctx):
 
 
 def test_p017_perf(ctx):
-    """P017: µs per layer call off vs on (P014 on; CUDA graph, 4 layers per graph as test_perf, same inputs → same
-    experts), best of 5 alternating rounds; GB/s of the bytes read (router bf16 or 12-bit + shared + experts with P014's
+    """P2605: µs per layer call off vs on (P1200 on; CUDA graph, 4 layers per graph as test_perf, same inputs → same
+    experts), best of 5 alternating rounds; GB/s of the bytes read (router bf16 or 12-bit + shared + experts with P1200's
     scale records)."""
     m = _st(ctx)
     dec, pre = _steps(ctx)
@@ -1025,17 +1025,17 @@ def test_p017_perf(ctx):
         20: lambda li: torch.cat([rows(dec[i:i + 4], li) for i in (0, 15, 31, 46, 60)]),
         64: lambda li: _in(ctx, 0, max(pre, key=lambda s: ctx.golden.steps[s]["num_tokens"]), li)[-64:].contiguous(),
     }
-    was = (m.patch_on(P014), m.patch_on(P017))
+    was = (m.patch_on(P1200), m.patch_on(P2605))
     lines, short = [], []
     try:
-        m.patch_set(P014, True)
+        m.patch_set(P1200, True)
         for M, mk in cases.items():
             vs = [mk(li) for li in lay]
             us = [int(m.forward(h, v)[7].item()) for h, v in zip(hs, vs)]
             best = {}
             for _ in range(5):
                 for on in (False, True):
-                    m.patch_set(P017, on)
+                    m.patch_set(P2605, on)
                     t = m.bench(hs, vs, 20, 5) / len(hs)
                     best[on] = min(best.get(on, 1e30), t)
             ex = sum(us) / len(us)
@@ -1046,14 +1046,14 @@ def test_p017_perf(ctx):
                          f"read) · {o - f:+.1f} µs ({(o / f - 1) * 100:+.1f}%) · experts {ex:.1f}")
             short.append(f"M={M} {f:.1f}→{o:.1f} ({(o / f - 1) * 100:+.1f}%)")
     finally:
-        m.patch_set(P014, was[0])
-        m.patch_set(P017, was[1])
-    ctx.detail("\n".join(["== moe.p017_perf (off → on, µs per layer call, P014 on)"] + lines))
+        m.patch_set(P1200, was[0])
+        m.patch_set(P2605, was[1])
+    ctx.detail("\n".join(["== moe.p017_perf (off → on, µs per layer call, P1200 on)"] + lines))
     return {"ok": True, "msg": "µs " + " · ".join(short)}
 
 
-# ---- P022 route_fast (p022_route_fast.cuh: k_route22 — one barrier stage, faster routing tail, same bits) --------------
-P022 = 22
+# ---- P2606 route_cta48 (p022_route_fast.cuh: k_route22 — one barrier stage, faster routing tail, same bits) --------------
+P2606 = 2606
 OUTS = ("out", "ids", "weights", "logits", "routed", "shared", "h_s", "experts")
 # moe.cu Plan as int32: U, uexp[512], ucnt[512], uoff[512], utok[640], uw[640], tpair[640], NT, tt_u[592], tt_t[592]
 PLAN_F = (("U", 1), ("uexp", 512), ("ucnt", 512), ("uoff", 512), ("utok", 640), ("uw", 640), ("tpair", 640), ("NT", 1),
@@ -1078,22 +1078,22 @@ def _plan(plan, M):
 
 
 def _call22(m, h, x, on):
-    """forward with P022 on/off → the 8 outputs + plan fields, sig, xf of that call"""
-    m.patch_set(P022, on)
+    """forward with P2606 on/off → the 8 outputs + plan fields, sig, xf of that call"""
+    m.patch_set(P2606, on)
     o = list(m.forward(h, x))
     plan, sig, xf = m.p022_state(h, x.shape[0])
     return o + [_plan(plan, x.shape[0]), sig, xf]
 
 
 def _onoff22(m, h, x, bad, tag, stat=None):
-    """P022 off, on, on again: the 8 outputs, every plan field, sig and xf bitwise (NaN-safe)"""
-    was = m.patch_on(P022)
+    """P2606 off, on, on again: the 8 outputs, every plan field, sig and xf bitwise (NaN-safe)"""
+    was = m.patch_on(P2606)
     try:
         ref = _call22(m, h, x, False)
         got = _call22(m, h, x, True)
         again = m.forward(h, x)
     finally:
-        m.patch_set(P022, was)
+        m.patch_set(P2606, was)
     for k in range(8):
         if not (_same(ref[k], got[k]) and _same(got[k], again[k])):
             bad.append(f"{tag} {OUTS[k]}")
@@ -1129,9 +1129,9 @@ def _rows22(pool, M, k, seed):
 
 
 def test_p022_bitwise(ctx):
-    """P022 on == off, bitwise: the 8 outputs (out, ids, weights, logits, routed, shared, h_s, experts) + rerun on, every
+    """P2606 on == off, bitwise: the 8 outputs (out, ids, weights, logits, routed, shared, h_s, experts) + rerun on, every
     plan field (U, uexp, ucnt, uoff, utok, uw, tpair, NT, tt_u, tt_t), sig, xf; all 48 layers + the MTP layer of this
-    rank (default P014/P017), M = 1, 2, 4, 5, 8, 16, 20, 33, 64 × rows: golden window (MTP: layer 47's), random, one
+    rank (default P1200/P2605), M = 1, 2, 4, 5, 8, 16, 20, 33, 64 × rows: golden window (MTP: layer 47's), random, one
     golden row M times, random × 8 with zero rows."""
     m = _st(ctx)
     r = ctx.rank
@@ -1155,9 +1155,9 @@ def test_p022_bitwise(ctx):
 
 
 def test_p022_ties(ctx):
-    """P022 on == off with forced ties / degenerate routing (layer 0's router replaced through p017_set): (a) experts in
+    """P2606 on == off with forced ties / degenerate routing (layer 0's router replaced through p017_set): (a) experts in
     groups of 4 with identical rows (every logit tied with 3 others), (b) 64 copies of one row at ids 5 mod 8, (c) all
-    zero (all logits 0: top-10 = ids 0…9), (d) the router × 64 (peaky: most p underflow to 0, ties at 0), (e) P017's
+    zero (all logits 0: top-10 = ids 0…9), (d) the router × 64 (peaky: most p underflow to 0, ties at 0), (e) P2605's
     forced ±inf / NaN rows; rows: golden, random, one row M times, zero rows; M = 1 … 64; all checks of _onoff22."""
     m = _st(ctx)
     h = _upload17(ctx, ctx.rank, 0)
@@ -1193,13 +1193,13 @@ def test_p022_ties(ctx):
 
 
 def test_p022_invariance(ctx):
-    """P022 on: rows of an M=64 call (golden rows) == the same rows alone (M=1, every row) and in M=4/5/20/33 slices, all
+    """P2606 on: rows of an M=64 call (golden rows) == the same rows alone (M=1, every row) and in M=4/5/20/33 slices, all
     row outputs bitwise; rerun bitwise; layers 0/23/47."""
     m = _st(ctx)
     bad, n = [], 0
-    was = m.patch_on(P022)
+    was = m.patch_on(P2606)
     try:
-        m.patch_set(P022, True)
+        m.patch_set(P2606, True)
         for li in (0, 23, 47):
             h = _h(ctx, ctx.rank, li)
             x = _p14_rows(ctx, ctx.rank, li, 64, 0)
@@ -1217,13 +1217,13 @@ def test_p022_invariance(ctx):
                 if not all(_same(part[j], full[j][a:b]) for j in range(7)):
                     bad.append(f"l{li} rows {a}:{b}")
     finally:
-        m.patch_set(P022, was)
+        m.patch_set(P2606, was)
     return {"ok": not bad, "msg": (f"on: M=1 / slices == M=64 rows bitwise ({n} calls, 7 row outputs, layers 0/23/47), rerun"
                                    if not bad else "differs: " + " ".join(bad[:8]))}
 
 
 def test_p022_perf(ctx):
-    """P022: µs per layer call off vs on (default P014/P017; CUDA graph of layers 0/3/5/23 as test_perf, so weights do not
+    """P2606: µs per layer call off vs on (default P1200/P2605; CUDA graph of layers 0/3/5/23 as test_perf, so weights do not
     stay in L2; the same golden inputs → the same experts), best of 7 alternating rounds × 5 replays. M=5: one sequence's
     5 verify rows; M=20: 4 sequences × 5 consecutive rows."""
     m = _st(ctx)
@@ -1243,7 +1243,7 @@ def test_p022_perf(ctx):
         20: lambda li: rows([s for i in (0, 16, 32, 48) for s in dec[i:i + 5]], li),
         64: lambda li: rows(dec[:64], li),
     }
-    was = m.patch_on(P022)
+    was = m.patch_on(P2606)
     lines, short = [], []
     try:
         for M, mk in cases.items():
@@ -1252,7 +1252,7 @@ def test_p022_perf(ctx):
             best = {}
             for _ in range(7):
                 for on in (False, True):
-                    m.patch_set(P022, on)
+                    m.patch_set(P2606, on)
                     t = m.bench(hs, vs, 20, 5) / len(hs)
                     best[on] = min(best.get(on, 1e30), t)
             f, o = best[False], best[True]
@@ -1260,7 +1260,7 @@ def test_p022_perf(ctx):
                          f"{sum(us) / len(us):.1f}")
             short.append(f"M={M} {f:.1f}→{o:.1f} ({o - f:+.1f})")
     finally:
-        m.patch_set(P022, was)
+        m.patch_set(P2606, was)
     ctx.detail("\n".join(["== moe.p022_perf (off → on, µs per layer call)"] + lines))
     return {"ok": True, "msg": "µs " + " · ".join(short)}
 

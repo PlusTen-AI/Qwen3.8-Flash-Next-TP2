@@ -1,4 +1,4 @@
-// p021_qsa_decode_attn.cuh — P021 qsa_decode_attn: decode QSA attention + LSE merge + gate (M ≤ 64 rows) in one kernel,
+// p021_qsa_decode_attn.cuh — P2300 qsa_decode_attn: decode QSA attention + LSE merge + gate (M ≤ 64 rows) in one kernel,
 // a 4-CTA thread-block cluster per row, partials on chip. Included by qsa.cu inside its anonymous namespace (after k_attn
 // / k_merge). Bitwise the same as k_attn + k_merge (and k_pattn): every rounding point is theirs.
 //   CTA g (cluster rank) owns k_merge's tile group g: tiles [17g, 17g+17) ∩ [0, ntl) of the row. Grid (4, M), 8 warps,

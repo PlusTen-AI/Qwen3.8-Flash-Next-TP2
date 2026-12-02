@@ -661,7 +661,7 @@ def test_prefill_perf(ctx):
                 g = prep(p0 + 8192 - T, T)
                 us = best(g)
                 kp = _kprof(m, g)
-                sc = kp.get("k_pscore", 0) + kp.get("k_tau", 0) + kp.get("k_cscore", 0)  # base or P009 kernels
+                sc = kp.get("k_pscore", 0) + kp.get("k_tau", 0) + kp.get("k_cscore", 0)  # base or P2119 kernels
                 se = kp.get("k_select", 0) + kp.get("k_cselect", 0) + kp.get("k_cfall", 0)
                 at = kp.get("k_pattn", 0)
                 pts[(T, ctxk)] = us
@@ -682,8 +682,8 @@ def test_prefill_perf(ctx):
             f"{proj:.2f}s) · target ≤{budget:.2f}s (per layer, best)"}
 
 
-# ---- P009 qsa_fast_index: patch on == off ---------------------------------------------------------------------------
-P009 = 9  # patches.def
+# ---- P2119 qsa_fast_index: patch on == off ---------------------------------------------------------------------------
+P2119 = 2119  # patches.def
 
 
 def _best(fn, reps):
@@ -701,7 +701,7 @@ def _best(fn, reps):
 
 
 def _p9_stats(m, pos):
-    """Candidates of the last P009 call's rows (pos [rows] of its first round): sampled rows (> 3,072 blocks) median /
+    """Candidates of the last P2119 call's rows (pos [rows] of its first round): sampled rows (> 3,072 blocks) median /
     min / max total and largest split, every-block rows, fallback rows."""
     cnt, nfb = m.p009_last(pos.shape[0])
     vis = (pos.long() + 1) // 4
@@ -719,15 +719,15 @@ def _p9_stats(m, pos):
 
 
 def test_p009(ctx):
-    """P009 qsa_fast_index == base, bitwise (selection and output), patch off then on per call: a whole 131,072-row
+    """P2119 qsa_fast_index == base, bitwise (selection and output), patch off then on per call: a whole 131,072-row
     prefill of layer 3 in 8,192-row calls (the long golden prompt repeated, as prefill_perf), every call timed both ways
-    (best of 3) → 12-layer totals, per-kernel µs at 8K / 32K / 128K; 128–2,048-row calls at 8K / 32K / 128K (P009 from
+    (best of 3) → 12-layer totals, per-kernel µs at 8K / 32K / 128K; 128–2,048-row calls at 8K / 32K / 128K (P2119 from
     512 rows, best of 5); a B=2 call whose sequences meet inside a row tile (4,000 + 4,192 rows, both orders); one
-    16,384-row call (two P009 rounds); constructed scores in 512-row calls (2^k levels with ties, all-zero blocks:
+    16,384-row call (two P2119 rounds); constructed scores in 512-row calls (2^k levels with ties, all-zero blocks:
     every-block candidates, sampled rows, crowded threshold bin, fallback rows)."""
     m = _mod(ctx)
     m.reserve(8192)
-    was = bool(m.patch_on(P009))
+    was = bool(m.patch_on(P2119))
     i = 3
     k0, n0, _ = _reqs(ctx)[1][0]
     with _step(ctx, k0) as f:
@@ -789,26 +789,26 @@ def test_p009(ctx):
                     m.patch_set("qsa_fast_index", on)
                     kp.append(_kprof(m, r))
                 pts[ck] = (t, kp)
-                ctx.detail(f"qsa p009 T=8192 ctx {ck}K: base {t[0]:.0f} us · P009 {t[1]:.0f} us · {st}")
-                for tag, d in zip(("base", "P009"), kp):
+                ctx.detail(f"qsa p009 T=8192 ctx {ck}K: base {t[0]:.0f} us · P2119 {t[1]:.0f} us · {st}")
+                for tag, d in zip(("base", "P2119"), kp):
                     ctx.detail(f"qsa p009   {tag} kernels(us): " + " ".join(f"{n} {v:.0f}" for n, v in sorted(d.items())))
         for ck in (8, 32, 128):
             for T in (128, 256, 512, 1024, 2048):
                 p0 = ck * 1024 - T
                 t, _, _, _ = both(f"T={T} {ck}K", [(c, rows(p0, T), p0)], reps=5)
-                ctx.detail(f"qsa p009 T={T} ctx {ck}K: base {t[0]:.0f} us · P009 {t[1]:.0f} us")
+                ctx.detail(f"qsa p009 T={T} ctx {ck}K: base {t[0]:.0f} us · P2119 {t[1]:.0f} us")
         c2 = [x.clone() for x in c]
         seqs = [(c, rows(L - 4000, 4000), L - 4000), (c2, rows(65536 - 4192, 4192), 65536 - 4192)]
         both("B=2", seqs)
         both("B=2 reversed", seqs[::-1])
         del c2
-        t, _, _, _ = both("T=16384 128K", [(c, rows(L - 16384, 16384), L - 16384)], reps=1)  # two P009 rounds
-        ctx.detail(f"qsa p009 T=16384 ctx 128K: base {t[0]:.0f} us · P009 {t[1]:.0f} us")
+        t, _, _, _ = both("T=16384 128K", [(c, rows(L - 16384, 16384), L - 16384)], reps=1)  # two P2119 rounds
+        ctx.detail(f"qsa p009 T=16384 ctx 128K: base {t[0]:.0f} us · P2119 {t[1]:.0f} us")
         torch.cuda.empty_cache()
         gen = torch.Generator(device="cuda").manual_seed(9)
         for nb, case in ((2048, "zero"), (2048, "levels"), (4096, "levels"), (4096, "zero"), (20000, "levels"),
                          (32768, "zero")):
-            T = 512  # ≥ kP9MinRows: through P009
+            T = 512  # ≥ kP9MinRows: through P2119
             p0 = 4 * nb
             cc = _cache(p0 + T + 8)
             cc[0].normal_(generator=gen)
@@ -819,7 +819,7 @@ def test_p009(ctx):
                 cc[2][:nb] = (v[None] * torch.exp2(lev.float())[:, None]).to(BF)
             qkv = torch.randn(T, 7296, device="cuda", generator=gen).to(BF)
             t, pos, _, _ = both(f"{case} {nb} blocks", [(cc, qkv, p0)], reps=2)
-            ctx.detail(f"qsa p009 {case} {nb} blocks, {T} rows: base {t[0]:.0f} us · P009 {t[1]:.0f} us · "
+            ctx.detail(f"qsa p009 {case} {nb} blocks, {T} rows: base {t[0]:.0f} us · P2119 {t[1]:.0f} us · "
                        f"{_p9_stats(m, pos)}")
             del cc
     finally:
@@ -838,8 +838,8 @@ def test_p009(ctx):
     return {"ok": not bad, "msg": msg}
 
 
-# ---- P021 qsa_decode_attn: decode attention in one cluster kernel == k_attn + k_merge (bitwise) ----------------------
-P21_VARIANTS = ((1, False, "k_pattn"), (2, True, "P021"), (2, False, "P021 no hint"), (3, False, "P021 kernel"))
+# ---- P2300 qsa_decode_attn: decode attention in one cluster kernel == k_attn + k_merge (bitwise) ----------------------
+P21_VARIANTS = ((1, False, "k_pattn"), (2, True, "P2300"), (2, False, "P2300 no hint"), (3, False, "P2300 kernel"))
 # attn_stage (variant, pass the max_pos hint, name); variant 0 = k_attn + k_merge
 
 
@@ -905,8 +905,8 @@ def _p21_run(m, variant, q, qkv, sel, a, mp=-1):
 
 
 def test_p021_bitwise(ctx):
-    """P021 attention stage == k_attn + k_merge (and k_pattn == both), bitwise on the gated output: the P021 cluster
-    kernel for every M and P021 as qsa_core runs it (k_attn + k_merge for the small calls). M 1, 2, 4, 5, 8, 16, 20, 33,
+    """P2300 attention stage == k_attn + k_merge (and k_pattn == both), bitwise on the gated output: the P2300 cluster
+    kernel for every M and P2300 as qsa_core runs it (k_attn + k_merge for the small calls). M 1, 2, 4, 5, 8, 16, 20, 33,
     64 rows in 1–4 sequences with uneven rows per sequence, long rows (128K positions, 512 spread blocks + tail, 65
     tiles; rows of a sequence share most blocks) and short ones (dense 0..p: every tile count 1..65 and the 17-tile
     group edges, so every helper/owner case of the 17th tiles), Q scale 1 / 4 / 30 / 0, caches with ties (runs of 8
@@ -974,18 +974,18 @@ def test_p021_bitwise(ctx):
             check(f"golden {s}..{e}", Q.contiguous(), X[s:e].contiguous(), sel, a, e - 1)
             if not torch.equal(attn, _p21_run(m, 0, Q.contiguous(), X[s:e].contiguous(), sel, a)):
                 bad.append(f"golden {s} stage≠core")
-    return {"ok": not bad, "msg": (f"bitwise {ncase} cases {nrow} rows: k_pattn·P021 kernel (every call)·P021 "
+    return {"ok": not bad, "msg": (f"bitwise {ncase} cases {nrow} rows: k_pattn·P2300 kernel (every call)·P2300 "
                                    "(qsa_core rule, with/without hint) = k_attn+k_merge" if not bad
                                    else "differs: " + "; ".join(bad[:5]))}
 
 
 def test_p021_core(ctx):
-    """qsa_core with P021 on == off, bitwise (output, selection, caches): layers 3, 27, 47 — the long golden prompt in
-    64-row calls (P021 on: with the max_pos hint, so short calls keep k_attn + k_merge), in 1–64-row calls over the
+    """qsa_core with P2300 on == off, bitwise (output, selection, caches): layers 3, 27, 47 — the long golden prompt in
+    64-row calls (P2300 on: with the max_pos hint, so short calls keep k_attn + k_merge), in 1–64-row calls over the
     sparse region (as test_invariance; no hint), and B=2 batches of its first 3,000 rows with the short prompt (32 + 29
-    rows per call, both orders); with P021 on, B=2 == alone."""
+    rows per call, both orders); with P2300 on, B=2 == alone."""
     m = _mod(ctx)
-    was = bool(m.patch_on(21))
+    was = bool(m.patch_on(2300))
     reqs = _reqs(ctx)
     bad, n = [], 0
     try:
@@ -1039,7 +1039,7 @@ def test_p021_core(ctx):
             torch.cuda.empty_cache()
     finally:
         m.patch_set("qsa_decode_attn", was)
-    return {"ok": not bad, "msg": (f"P021 on = off bitwise (output·selection·cache), with it on B=2 = alone · 64-row "
+    return {"ok": not bad, "msg": (f"P2300 on = off bitwise (output·selection·cache), with it on B=2 = alone · 64-row "
                                    f"calls·1–64-row splits·B=2 both orders · layers 3·27·47 · {n} rows/setting"
                                    if not bad else "differs: " + ", ".join(bad[:6]))}
 
@@ -1074,7 +1074,7 @@ def _p21_graph_us(m, variant, runs, iters=24, reps=7):
 
 
 def test_p021_perf(ctx):
-    """µs per call of the decode attention stage: base (k_attn + k_merge) · k_pattn · the P021 cluster kernel · P021 as
+    """µs per call of the decode attention stage: base (k_attn + k_merge) · k_pattn · the P2300 cluster kernel · P2300 as
     qsa_core runs it with the max_pos hint (base kernels while rows × tiles < 280 + 6·rows or one row per sequence
     up to 6). Graph replay of 24 calls cycling 24 input
     sets (other selections in the same caches / other caches → L2-cold as in a step, where 12 layers' caches and the
@@ -1099,8 +1099,8 @@ def test_p021_perf(ctx):
             s = sel[st[b]:st[b + 1], :2051]
             uniq += int(torch.unique(s[s >= 0]).numel())
         mb = uniq * 1024 / 1e6
-        ctx.detail(f"qsa p021 perf {tag} M={runs[0][0].shape[0]}: base {us[0]:.1f} · k_pattn {us[1]:.1f} · P021 kernel "
-                   f"{us[3]:.1f} · P021 as run {us[2]:.1f} us/call · unique K‖V {mb:.2f} MB")
+        ctx.detail(f"qsa p021 perf {tag} M={runs[0][0].shape[0]}: base {us[0]:.1f} · k_pattn {us[1]:.1f} · P2300 kernel "
+                   f"{us[3]:.1f} · P2300 as run {us[2]:.1f} us/call · unique K‖V {mb:.2f} MB")
         rows.append(f"{tag} {us[0]:.0f}/{us[1]:.0f}/{us[3]:.0f}/{us[2]:.0f}")
 
     for B, T, step in ((1, 1, 4), (2, 1, 4), (4, 1, 4), (1, 4, 4), (1, 5, 4), (2, 5, 4), (3, 5, 4), (4, 5, 4), (4, 5, 32),
@@ -1138,7 +1138,7 @@ def test_p021_perf(ctx):
     rec("real 8.6K 1×5", runs)
     del runs, keep
     torch.cuda.empty_cache()
-    return {"ok": True, "msg": "µs/call base/k_pattn/P021 kernel/P021: " + " · ".join(rows)
+    return {"ok": True, "msg": "µs/call base/k_pattn/P2300 kernel/P2300: " + " · ".join(rows)
             + " (graph replay, outside L2, best of 7)"}
 
 
@@ -1202,14 +1202,14 @@ def _long_cache(cap, gen, kind):
 def test_long_pos(ctx):
     """1M window (YaRN×4, ramp 1M). Synthetic caches of 1M positions (dense / spread / levels compressed keys, see
     _long_cache), 512 rows ending at 300,000, 524,288 and 1,048,576 (dense also at 131,072: base tier with the hint,
-    wide tier without): the decode path (64-row calls, with and without the max_pos hint), the base prefill path (P009
-    off, one call) and P009 (one call, with and without the hint) → bitwise the same selection, output and cache rows
+    wide tier without): the decode path (64-row calls, with and without the max_pos hint), the base prefill path (P2119
+    off, one call) and P2119 (one call, with and without the hint) → bitwise the same selection, output and cache rows
     the call writes (K‖V, raw and compressed keys of [L − 512, L)); spread / levels (the rows' own compressed keys
     zeroed) → selection == the torch reference top-512 (_ref_sel, exact there); dense → rows equal to the fp64
-    reference counted, differing blocks reported with their score gap to the 512th. P009 fallback rows reported."""
+    reference counted, differing blocks reported with their score gap to the 512th. P2119 fallback rows reported."""
     m = _mod(ctx)
     m.reserve(8192)
-    was = bool(m.patch_on(P009))
+    was = bool(m.patch_on(P2119))
     i, T = 3, 512
     gen = torch.Generator(device="cuda").manual_seed(1)
     bad, info, fbs, nrun = [], [], [], 0
@@ -1240,11 +1240,11 @@ def test_long_pos(ctx):
                 run("decode", lambda: _feed(m, i, c, qkv, p0, [64], q=True, hint=True), True)
                 run("decode no hint", lambda: _feed(m, i, c, qkv, p0, [64], hint=False), True)
                 run("prefill", lambda: _call(m, i, [(c, qkv, p0)], hint=True), False)
-                run("P009", lambda: _call(m, i, [(c, qkv, p0)], hint=True), True)
+                run("P2119", lambda: _call(m, i, [(c, qkv, p0)], hint=True), True)
                 pos = torch.arange(p0, L, dtype=torch.int32, device="cuda")
                 st = _p9_stats(m, pos)
                 fbs.append(f"{kind} {LONG_TAG[L]} {m.p009_last(T)[1]}")
-                run("P009 no hint", lambda: _call(m, i, [(c, qkv, p0)], hint=False), True)
+                run("P2119 no hint", lambda: _call(m, i, [(c, qkv, p0)], hint=False), True)
                 nrun += len(runs)
                 ra, rs, _, qi = runs["decode"]
                 for name, r in runs.items():
@@ -1255,7 +1255,7 @@ def test_long_pos(ctx):
                 ref, S = _ref_sel(qi, c[2], pos.tolist())
                 eq = (rs == ref).all(1)
                 ne = int((~eq).sum())
-                line = f"qsa long {kind} L={L}: sel == reference {T - ne}/{T} · P009 {st}"
+                line = f"qsa long {kind} L={L}: sel == reference {T - ne}/{T} · P2119 {st}"
                 if ne:
                     gs, rr = _sel_sets(rs[~eq]), _sel_sets(ref[~eq])
                     worst = 0.0
@@ -1278,9 +1278,9 @@ def test_long_pos(ctx):
         m.patch_set("qsa_fast_index", was)
         _rope_default(m)
         torch.cuda.empty_cache()
-    msg = (f"bitwise {nrun} runs (decode with/without hint·prefill·P009 with/without hint, 128K at the base/wide tier; "
+    msg = (f"bitwise {nrun} runs (decode with/without hint·prefill·P2119 with/without hint, 128K at the base/wide tier; "
            "selection·output·cache) · spread·levels selection = torch reference" if not bad
            else "differs: " + ", ".join(bad[:6]))
-    return {"ok": not bad, "msg": msg + " · " + (" · ".join(info) + " · " if info else "") + "P009 fallback rows/512: "
+    return {"ok": not bad, "msg": msg + " · " + (" · ".join(info) + " · " if info else "") + "P2119 fallback rows/512: "
             + ", ".join(fbs)}
 
