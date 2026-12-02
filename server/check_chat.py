@@ -14,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "tools")]
 import qlog  # noqa: E402
 
-from chat import Chat, Detok, Parser  # noqa: E402
+from qwen_chat import Chat, Detok, Parser  # noqa: E402
 
 MD = "/models/Qwen3.8-Flash-Next-FP4-Local"
 gold = json.load(open("/work/results/raw/dump/20261111-1632/tokens.json"))

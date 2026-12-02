@@ -328,6 +328,30 @@ size_t Engine::kv_full(int tokens) const {
   return caches * n;
 }
 
+size_t Engine::kv_copies(int tokens) const {
+  const size_t caches = kLayers / 4 + (c_.mtp ? 1 : 0);
+  const int t = std::min(c_.ctx, tokens);
+  size_t n = 0;
+  for (int kind = 0; kind < 3; kind++) n += kv_bytes(kind, t) > kv_wstart(kind, t) / KvPool::kChunk * KvPool::kChunk;
+  return caches * n;
+}
+
+// iface 1 mem_free (the server's memory watch, server/kvguard.py): MemAvailable, the field this engine's pool is sized
+// by (kv_pool_init) — the driver takes page cache back for CUDA memory on GB10, so with the pool mapped MemFree may sit
+// near zero while nothing is short (0.1.7's memwatch rule; server/model.py MEM_FIELD)
+std::vector<double> Engine::mem_free() {
+  const float mine = float(mem_available_gib());
+  float* d = nullptr;  // (no legacy-stream memset: every byte is written on s_ before it is read)
+  CUDA_CHECK(cudaMalloc(&d, 3 * sizeof(float)));
+  CUDA_CHECK(cudaMemcpyAsync(d, &mine, 4, cudaMemcpyHostToDevice, s_));
+  comm_->all_gather_f32(d, d + 1, 1, s_);
+  float both[2];
+  CUDA_CHECK(cudaMemcpyAsync(both, d + 1, 8, cudaMemcpyDeviceToHost, s_));
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  CUDA_CHECK(cudaFree(d));
+  return {double(both[0]), double(both[1])};
+}
+
 int Engine::kv_cover_of(int s) const {
   int t = c_.ctx;
   for (auto& a : kv_arr_[s]) {

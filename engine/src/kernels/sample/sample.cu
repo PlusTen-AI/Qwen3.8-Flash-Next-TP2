@@ -39,7 +39,7 @@
 #include "core/log.h"
 #include "model/patches.h"
 
-namespace q38 {
+namespace PLUS_NS {
 namespace cg = cooperative_groups;
 
 namespace {
@@ -1460,4 +1460,4 @@ unsigned sample_cands_slow(bool reset) {
   return n;
 }
 
-}  // namespace q38
+}  // namespace PLUS_NS

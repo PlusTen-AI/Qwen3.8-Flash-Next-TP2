@@ -1,6 +1,6 @@
 import json, sys
 sys.path[:0] = ["/work/src/server", "/work/src/tools"]
-from chat import Chat, normalize_messages, normalize_tools, thinking_mode
+from qwen_chat import Chat, normalize_messages, normalize_tools, thinking_mode
 C = Chat("/models/Qwen3.8-Flash-Next-FP4-Local")
 out = []
 for b in json.load(sys.stdin):

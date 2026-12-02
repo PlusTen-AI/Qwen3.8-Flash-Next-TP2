@@ -1,0 +1,70 @@
+# plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py, engine/CMakeLists.txt:
+# -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
+# 0.1.7's names (q38 / Q38_ / qwen38-…), kept: the deployed recipe, containers, metrics and settings use them.
+short = "q38"                       # C++ namespace q38, metric prefix q38_, extensions q38_<family>
+env = "Q38"                         # environment Q38_<SECTION>_<KEY>, Q38_PATCHES, …; patches.def entries Q38_PATCH(…)
+project = "qwen38-engine"           # docker label project=…, the nodes' work folder
+served = "Qwen/Qwen3.8-Flash-Next"  # the official Hugging Face name served in the API
+ckpt = "Qwen3.8-Flash-Next-FP4-Local"  # the checkpoint folder (/models/<ckpt> in the containers)
+image = "qwen38-plus"               # image name: qwen38-plus:dev (development), :<Dockerfile sha256[:8]> (deployed)
+container = "qwen38-tp2-plus"       # the server's container (the development server: qwen38-tp2-plus-dev)
+stem = "qwen38"                     # 0.1.7's public stem (owned_by qwen38-engine, the dev container / lock names)
+
+# the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
+# with — a plus commit or tag; "" = the tree's current common/ (a living engine)
+common = ""
+# model files that replace a common file of the same path (each with its reason). The server, its checks, the dev tools
+# and patch_check are common since the unification's Qwen move (12-02: the model's part in server/model.py,
+# chat_model.py + qwen_chat.py, media.py, serve.model.toml); core/common.h → model/consts.h, core/kv_pool common. Left:
+# this engine's own transport, weight loader and linear, which its model code calls directly (moving them changes model
+# code, its PDL order and its speed — each needs the golden and step_prof, not a move)
+overrides = [
+  "engine/src/core/comm.cc",        # Qwen's NCCL bootstrap and collectives (its RdmaAR owned by model.h; no Transport)
+  "engine/src/core/comm.h",
+  "engine/src/core/weights.cc",     # seg / csf / own placement rules (CSF expert scales decoded at load) — not in base's
+  "engine/src/core/weights.h",
+  "engine/src/kernels/comm/rdma_ar.cu",  # RdmaAR owned by the model (model.h), older than base's (no Transport)
+  "engine/src/kernels/comm/rdma_ar.h",
+  "engine/src/kernels/linear/linear.cu", # the oldest linear: its PDL is P380 dec_pdl (weights before the wait), base's
+  "engine/src/kernels/linear/linear.h",  # is P061 lin_pdl (another order + L2 prefetch); no P098 / P114 / P115 / P670
+  "engine/src/kernels/misc/p380_pdl.cuh",       # Qwen's own P380 PDL rule (its kernels and linear call p380::on)
+]
+# common files this engine's repo does not have (tools/export.sh leaves them out): base's frame (program, cache, spec,
+# stage, step, lanes, misc) would be compiled into this engine by its source globs, the rest is unused by its server and
+# tools
+omit = [
+  "docs/frame.md",
+  "docs/ladder.md",
+  "docs/new-engine.md",
+  "engine/src/core/cache.cc",
+  "engine/src/core/cache.h",
+  "engine/src/core/lanes.cc",
+  "engine/src/core/lanes.h",
+  "engine/src/core/program.cc",
+  "engine/src/core/program.h",
+  "engine/src/core/spec.cc",
+  "engine/src/core/spec.h",
+  "engine/src/core/stage.cc",
+  "engine/src/core/stage.h",
+  "engine/src/core/step.cc",
+  "engine/src/core/step.h",
+  "engine/src/kernels/linear/p098_lin12_prefill.cuh",
+  "engine/src/kernels/linear/p114_lin_pair.cuh",
+  "engine/src/kernels/linear/p670_lin_parts.cuh",
+  "engine/src/kernels/misc/misc.cu",
+  "engine/src/kernels/misc/misc.h",
+  "engine/src/kernels/misc/p350_l2pf.cuh",
+  "engine/tests/bind/frame.cpp",
+  "engine/tests/conc_prof.py",
+  "engine/tests/fake_engine.py",
+  "engine/tests/mem_report.py",
+  "engine/tests/step_prof.py",
+  "engine/tests/test_frame.py",
+  "server/test_sched.py",
+  "tools/agent.sh",
+  "tools/build.sh",
+  "tools/floor.py",
+  "tools/floor_model.example.py",
+  "tools/watch.sh",
+]

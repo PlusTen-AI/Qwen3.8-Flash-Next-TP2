@@ -3,7 +3,7 @@
 
 #include "core/log.h"
 
-namespace q38 {
+namespace PLUS_NS {
 namespace {
 void ck(CUresult r, const char* what) {
   if (r == CUDA_SUCCESS) return;
@@ -17,34 +17,43 @@ KvPool::KvPool(size_t chunks) {
   int dev = 0;
   CUDA_CHECK(cudaGetDevice(&dev));
   CUDA_CHECK(cudaFree(nullptr));  // the runtime's primary context is current: the driver calls below use it
-  CUmemAllocationProp prop{};
-  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-  prop.location.id = dev;
+  prop_.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop_.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop_.location.id = dev;
   size_t g = 0;
-  ck(cuMemGetAllocationGranularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
+  ck(cuMemGetAllocationGranularity(&g, &prop_, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
   if (kChunk % g) qlog::fail("kv pool", "chunk %zu B is not a multiple of the granularity %zu B", kChunk, g);
-  acc_.location = prop.location;
+  acc_.location = prop_.location;
   acc_.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  free_.reserve(chunks);
-  for (size_t i = 0; i < chunks; i++) {
+  if (!resize(chunks)) qlog::fail("kv pool", "creating %zu chunks", chunks);
+}
+
+bool KvPool::resize(size_t chunks) {
+  if (chunks < total_) {
+    if (total_ - chunks > free_.size()) return false;
+    while (total_ > chunks) cuMemRelease(free_.back()), free_.pop_back(), total_--;
+    return true;
+  }
+  free_.reserve(free_.size() + (chunks - total_));
+  for (size_t i = total_; i < chunks; i++) {
     CUmemGenericAllocationHandle h;
-    const CUresult r = cuMemCreate(&h, kChunk, &prop, 0);
+    const CUresult r = cuMemCreate(&h, kChunk, &prop_, 0);
     if (r != CUDA_SUCCESS) {
-      for (auto x : free_) cuMemRelease(x);
+      for (; i > total_; i--) cuMemRelease(free_.back()), free_.pop_back();  // the ones made by this call
       ck(r, "creating the pool's chunks (less memory than planned?)");
     }
     free_.push_back(h);
   }
   total_ = chunks;
+  return true;
 }
 
 KvPool::~KvPool() {
   cudaDeviceSynchronize();
-  for (auto& a : arr_) {
+  for (auto& a : arr_)  // every mapping first: a group's reservation goes with its first array
     for (size_t i = 0; i < a.h.size(); i++) cuMemUnmap(a.base + i * kChunk, kChunk), unref(a.h[i]);
-    if (a.base) cuMemAddressFree(a.base, a.va);
-  }
+  for (auto& a : arr_)
+    if (a.own) cuMemAddressFree(a.base, a.own);
   if (tmp_) cuMemAddressFree(tmp_, kChunk);
   for (auto h : free_) cuMemRelease(h);
 }
@@ -70,12 +79,18 @@ void KvPool::map(CUdeviceptr at, CUmemGenericAllocationHandle h, bool access) {
   if (access) ck(cuMemSetAccess(at, kChunk, &acc_, 1), "chunk access");
 }
 
-int KvPool::add(size_t bytes) {
-  Arr a;
-  a.va = chunks_for(bytes) * kChunk;
-  ck(cuMemAddressReserve(&a.base, a.va, kChunk, 0, 0), "reserving a cache's address range");
-  arr_.push_back(std::move(a));
-  return int(arr_.size()) - 1;
+int KvPool::add(size_t bytes, int n) {
+  if (n < 1) qlog::fail("kv pool", "add: %d arrays", n);
+  const size_t va = chunks_for(bytes) * kChunk;
+  CUdeviceptr base = 0;
+  ck(cuMemAddressReserve(&base, va * n, kChunk, 0, 0), "reserving a cache's address range");
+  const int first = int(arr_.size());
+  for (int i = 0; i < n; i++) {
+    Arr a;
+    a.base = base + i * va, a.va = va, a.own = i ? 0 : va * n;
+    arr_.push_back(std::move(a));
+  }
+  return first;
 }
 
 bool KvPool::grow(int id, size_t bytes, cudaStream_t s) {
@@ -164,4 +179,4 @@ size_t KvPool::sole(int id) const {
   return n;
 }
 
-}  // namespace q38
+}  // namespace PLUS_NS

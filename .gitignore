@@ -3,6 +3,8 @@ CLAUDE.md
 /results/
 serve.local.toml
 tools/site.local.sh
+# reference sources (the official serving code, vLLM, SGLang) read for the port, not part of the engine
+/ref/
 # work data and caches
 .work/
 .venv/

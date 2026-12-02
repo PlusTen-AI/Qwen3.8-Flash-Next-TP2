@@ -1,18 +1,20 @@
-"""Server entry (./start.sh runs it in the image on the head = rank 0 and the worker = rank 1).
-Settings: serve.toml + serve.local.toml (+ --set); the link addresses come from the launcher's probe (Q38_HEAD_IP =
-the head's CX7 address for NCCL / RDMA bootstrap, Q38_PEER_IP = the worker's, for the command link).
+"""Server entry (./start.sh runs it in the image on the head = rank 0 and on every worker = rank 1 … world − 1).
+Settings: serve.toml < serve.model.toml < serve.local.toml < environment < --set (server/settings.py); the link
+addresses come from the launcher's probe (XX_HEAD_IP = the head's CX7 address for NCCL / RDMA bootstrap, XX_PEER_IPS =
+the workers' in rank order, for the command link; XX_PEER_IP = the one worker's, world 2; world > 2: XX_HEAD_IP = the
+head's address this rank reaches (the rendezvous), XX_PEER_IPS = the workers' addresses off the cables, XX_LINKS = this
+rank's ring links → init(cfg).links).
 
-Start: rank 0's HTTP front answers at once (/health 503 "loading"); both ranks open the command link and compare
-settings and sources, load the engine with the same settings (TP2 collectives pair up), and rank 0 turns ready
-(/health 200). Rank 1 replays rank 0's engine calls (link.py); rank 0 runs the scheduler — every engine call — in the
-main thread, the thread that initialised the engine.
+Start: rank 0's HTTP front answers at once (/health 503 "loading"); every rank opens the command link and compares
+settings and sources, loads the engine with the same settings (iface 1 init(cfg), docs/iface.md: the collectives pair
+up) and checks the engine's interface version, and rank 0 turns ready (/health 200). The workers replay rank 0's engine
+calls (link.py); rank 0 runs the scheduler — every engine call — in the main thread, the thread that initialised the
+engine.
 Stop (SIGTERM / SIGINT to rank 0, e.g. ./stop.sh → docker stop): new requests get 503, running ones get
-server.drain_seconds to finish and are then cut with a normal ending; rank 0 closes the link, both ranks destroy the
-engine (RDMA proxy and QPs, NCCL) and exit. A second signal leaves at once. A signal while loading leaves at once.
-If the other rank goes away, a watcher thread fails the running requests (503 / an error event) and leaves at once."""
+server.drain_seconds to finish and are then cut with a normal ending; rank 0 closes the link, every rank destroys the
+engine (RDMA proxy and QPs, NCCL) and exits. A second signal leaves at once. A signal while loading leaves at once.
+If another rank goes away, a watcher thread fails the running requests (503 / an error event) and leaves at once."""
 import os
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")  # the vision tower's memory: segments grow
-# in place instead of piling up per input size (its peak is taken at start, before the KV pool)
 import argparse
 import glob
 import hashlib
@@ -28,13 +30,15 @@ ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(ROOT, "engine", "tests"), os.path.join(ROOT, "tools")]
 import qlog  # noqa: E402
 
+import iface  # noqa: E402
 import link  # noqa: E402
+import model  # noqa: E402  (MODEL: the model's hooks, docs/iface.md §2)
+import names  # noqa: E402
 import settings  # noqa: E402
-from memwatch import MEM_POLL_S, MemWatch, mem_available_gib  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
-ap.add_argument("--model", default="/models/Qwen3.8-Flash-Next-FP4-Local", help="checkpoint folder in the container")
+ap.add_argument("--model", default=f"/models/{names.CKPT}", help="checkpoint folder in the container")
 ap.add_argument("--table", default="/work/results/tensor_table.tsv")
 ap.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE", help="override a setting")
 a = ap.parse_args()
@@ -42,36 +46,87 @@ try:
     S = settings.load(ROOT, a.set)
 except settings.SettingsError as e:
     qlog.fail("serve", str(e))
-sv, cl, md, dc = S["server"], S["cluster"], S["model"], S["decode"]
-if dc["copy"] and not (2 <= dc["copy_rows"] <= 16 and dc["copy_match"] >= 4):
-    qlog.fail("serve", f"decode.copy_rows must be 2 … 16 (the GDN layers' verify records) and decode.copy_match ≥ 4, "
-                       f"got {dc['copy_rows']} / {dc['copy_match']}")
-if not sv["kv_pool"]:  # every slot's caches up front: refuse what cannot fit instead of allocating until it fails
-    import glob
-    with open("/proc/meminfo") as f:
-        avail = next(int(x.split()[1]) for x in f if x.startswith("MemAvailable:")) / 1048576
-    weights = sum(os.path.getsize(x) for x in glob.glob(os.path.join(a.model, "tensors", "*.safetensors"))) / 2 / 2**30
-    need = sv["slots"] * sv["context"] * 17472 / 2**30  # 13 attention caches × 1,344 B per token per rank
-    room = avail - weights - 17 - sv["memory_free_gib"]  # 17 GiB: workspaces, runtime, the server (measured ~16.6)
-    if need > room:
-        qlog.fail("serve", f"server.kv_pool false: {sv['slots']} slots × {sv['context']:,} tokens need {need:.1f} GiB of "
-                           f"caches per machine, about {room:.1f} GiB fit — fewer slots, a smaller context or kv_pool true")
-if sv["context"] > 262144 * max(1.0, float(md["yarn_factor"])):
-    qlog.fail("serve", f"server.context {sv['context']:,} is past 262,144 × model.yarn_factor {md['yarn_factor']} — raise "
-                       "the factor (4 for 1,048,576) or lower the context")
-head, peer = os.environ.get("Q38_HEAD_IP", ""), os.environ.get("Q38_PEER_IP", "")
-if not head or not peer:
-    qlog.fail("serve", "Q38_HEAD_IP / Q38_PEER_IP not set — start the server with ./start.sh")
+sv, cl, dc = S["server"], S["cluster"], S["decode"]
+# Draft rounds (decode.draft): model.DRAFTS drafts a round (MODEL: the drafter's block − 1) — or decode.drafts when the
+# model lets it be set (MODEL: its serve.model.toml's [decode] drafts, within server/model.py DRAFTS_RANGE). Every slot
+# verifies up to drafts + 1 rows a round, so the engine keeps logits for slots × (drafts + 1) rows; plain decoding: one
+# row a slot
+ND = dc.get("drafts", model.DRAFTS)
+lo, hi = getattr(model, "DRAFTS_RANGE", (model.DRAFTS, model.DRAFTS))
+if dc["draft"] and not lo <= ND <= hi:
+    qlog.fail("serve", f"decode.drafts must be {lo} … {hi}, got {ND}")
+BLOCK = ND if dc["draft"] else 0
+# P168 copy drafts (decode.copy, with draft rounds): a copy round verifies up to decode.copy_rows rows of one request,
+# within the engine's rows of one sequence in a verify step (MODEL: model.VERIFY_ROWS)
+COPY = bool(BLOCK and dc["copy"])
+VROWS = min(64, model.VERIFY_ROWS)
+if COPY and not 2 <= dc["copy_rows"] <= VROWS:
+    qlog.fail("serve", f"decode.copy_rows must be 2 … {VROWS} (the engine's verify rows of one sequence), got "
+                       f"{dc['copy_rows']}")
+LOGIT_ROWS = max(sv["slots"] * (BLOCK + 1), dc["copy_rows"] if COPY else 0)
+# init's cfg.draft (every rank): the drafter an engine declares at init (decode.draft with a drafter: MODEL:
+# model.DRAFTER and its drafts a round) — None, so a server without draft rounds holds no drafter
+DRAFT = {"kind": model.DRAFTER, "n": BLOCK} if BLOCK else None
+# ranks (cluster.world, default 2): the model's engine builds for model.WORLDS only
+WORLD = int(cl.get("world", 2))
+if WORLD not in model.WORLDS:
+    qlog.fail("serve", f"cluster.world {WORLD}: this engine runs on {' / '.join(map(str, model.WORLDS))} ranks "
+                       "(server/model.py WORLDS)")
+MAX_CONTEXT = model.MAX_CONTEXT  # MODEL: the model's positions
+# MODEL (server/model.py, optional): wrap(eng, rank, S) → what every rank's engine calls go to — rank 0's through the
+# command link (link.Mirror), the others' replayed (link.replay) — made on each rank after init, in the same order: e.g.
+# the engine with a model part that runs on every rank in step with it (a vision tower with its own collectives); it
+# forwards every other call to eng. The server's own reads (kvguard, patches, close) stay on eng.
+WRAP = hasattr(model, "wrap")
+if not 1 <= sv["context"] <= MAX_CONTEXT:
+    qlog.fail("serve", f"server.context {sv['context']:,}: 1 … {MAX_CONTEXT:,} tokens (the model's limit)")
+# P125 kv_pool (patches.kv_pool; the engine reads the same switch from XX_PATCHES, set from [patches] by the launcher)
+KV_POOL = S["patches"].get("kv_pool", settings.patch_names(ROOT).get("kv_pool", False))
+for x in os.environ.get(names.env("PATCHES"), "").split(","):
+    if x.strip() in ("+kv_pool", "-kv_pool"):
+        KV_POOL = x.strip()[0] == "+"
+# Refuse what cannot fit instead of allocating until it fails. GB10: CUDA allocates from free pages only (the page cache
+# does not make room — drop caches before a start), so the check reads MemFree (MODEL: server/model.py MEM_FIELD, an
+# engine whose pool and memory watch go by another /proc/meminfo field, e.g. MemAvailable). A rank takes
+# model.engine_gib (MODEL: its weights + workspaces + a chunk's activations) + its slots' fixed state (model.SLOT_BYTES
+# each) + the caches (model.TOKEN_BYTES a token) — with the pool at least one chunk's prompt (kv_pool_init takes the
+# rest and checks again), else slots × context up front.
+if model.ENGINE_GIB <= 0 or model.TOKEN_BYTES <= 0:
+    qlog.fail("serve", "MODEL: server/model.py ENGINE_GIB / TOKEN_BYTES (/ SLOT_BYTES) not filled in")
+ENGINE_GIB = model.engine_gib(sv["chunk"])
+MEM_FIELD = getattr(model, "MEM_FIELD", "MemFree")
+with open("/proc/meminfo") as f:
+    free = next(int(x.split()[1]) for x in f if x.startswith(MEM_FIELD + ":")) / 1048576
+toks = (max(sv["chunk"], 8192) if KV_POOL else sv["slots"] * sv["context"])
+need = (toks * model.TOKEN_BYTES + sv["slots"] * model.SLOT_BYTES) / 2**30
+room = free - ENGINE_GIB - sv["memory_free_gib"]
+if need > room:
+    qlog.fail("serve", (f"no room for the KV pool: about {room:.1f} GiB left after the engine and memory_free_gib "
+                        f"{sv['memory_free_gib']:g}" if KV_POOL else
+                        f"{sv['slots']} slots × {sv['context']:,} tokens need {need:.1f} GiB of caches per machine, "
+                        f"about {room:.1f} GiB fit — fewer slots, a smaller context or patches.kv_pool"))
+head = os.environ.get(names.env("HEAD_IP"), "")
+peers = [x for x in os.environ.get(names.env("PEER_IPS"), os.environ.get(names.env("PEER_IP"), "")).split(",") if x]
+if not head or not peers:
+    qlog.fail("serve", f"{names.env('HEAD_IP')} / {names.env('PEER_IPS')} not set — start the server with ./start.sh")
+if len(peers) != WORLD - 1:
+    qlog.fail("serve", f"{len(peers)} worker address(es) for cluster.world {WORLD} ({names.env('PEER_IPS')})")
+if not 0 <= a.rank < WORLD:
+    qlog.fail("serve", f"--rank {a.rank} of world {WORLD}")
 LOG = "/work/results/serve"
 os.makedirs(LOG, exist_ok=True)
-LOG_HOST = os.environ.get("Q38_LOG_HOST", LOG)  # the same folder as the host sees it (for the screen)
+LOG_HOST = os.environ.get(names.env("LOG_HOST"), LOG)  # the same folder as the host sees it (for the screen)
 if a.rank == 0:
-    commit = os.environ.get("Q38_COMMIT", "")
+    commit = os.environ.get(names.env("COMMIT"), "")
     rails = len([x for x in os.environ.get("NCCL_IB_HCA", "").split(",") if x])
-    qlog.banner([f"plus {settings.version()}{' · ' + commit if commit else ''} · Qwen3.8-Flash-Next engine",
+    if WORLD > 2:  # the ring: rails a cable from XX_LINKS ("next=a+b;prev=…")
+        rails = len(os.environ.get(names.env("LINKS"), "").split(";")[0].split("+"))
+    qlog.banner([f"plus {settings.version()}{' · ' + commit if commit else ''} · {model.NAME} engine",
                  f"model    {a.model}",
-                 f"image    {os.environ.get('Q38_IMAGE', '?')}",
-                 f"cluster  TP2 · head {head} ↔ worker {peer}" + (f" · {rails} rail{'s' if rails > 1 else ''}" if rails else "")])
+                 f"image    {os.environ.get(names.env('IMAGE'), '?')}",
+                 f"cluster  TP{WORLD}{' · ring' if WORLD > 2 else ''} · head {head} ↔ worker{'s' if len(peers) > 1 else ''} "
+                 f"{', '.join(peers)}" +
+                 (f" · {rails} rail{'s' if rails > 1 else ''}" if rails else "")])
 
 
 def load_engine(rank):
@@ -91,43 +146,30 @@ def digest():
     """What both ranks must agree on: settings, engine switches from the environment, and the sources."""
     h = hashlib.sha256()
     for f in sorted(glob.glob(os.path.join(ROOT, "engine", "src", "**", "*"), recursive=True) +
-                    glob.glob(os.path.join(HERE, "*.py")) + [os.path.join(ROOT, "engine", "tests", "bind", "engine.cpp")]):
+                    glob.glob(os.path.join(HERE, "*.py")) + [os.path.join(ROOT, "engine", "tests", "bind", "engine.cpp")] +
+                    glob.glob(os.path.join(ROOT, "engine", "tests", "bind", "*.h"))):
         if os.path.isfile(f):
             h.update(f.encode())
             with open(f, "rb") as fh:
                 h.update(fh.read())
-    env = {k: os.environ.get(k, "") for k in ("Q38_PATCHES", "Q38_DRAFT_LM", "Q38_RDMA_INIT")}
+    env = {k: os.environ.get(k, "") for k in (names.env("PATCHES"), names.env("RDMA_INIT"))}
     st = {k: v for k, v in S.items() if k != "paths"}
     st["server"] = {k: v for k, v in st["server"].items() if k != "api_key"}  # rank 0 only (HTTP)
     return {"settings": json.dumps(st, sort_keys=True),
             "engine switches": json.dumps(env, sort_keys=True), "sources": h.hexdigest(), "model": a.model}
 
 
-class Calls:
-    """What both ranks run in the same order (rank 0 through link.Mirror, rank 1 by link.replay): the engine's calls,
-    and the vision tower's slices — so the tower's collectives (its own NCCL communicator) never overlap the engine's.
-    jobs (rank 0): media.TowerJobs, which holds the item's pixels and takes its embeddings back."""
-    def __init__(self, eng, tower=None, jobs=None):
-        self.eng, self.tower, self.jobs = eng, tower, jobs
-
-    def __getattr__(self, name):
-        return getattr(self.eng, name)
-
-    def tower_begin(self, jid, grids, shape):
-        px = None
-        if self.jobs is not None:
-            j = self.jobs.head()
-            assert j is not None and j.id == jid, (jid, j and j.id)
-            px = j.px
-        self.tower.job_begin(grids, shape, px)
-
-    def tower_blocks(self, k0, k1):
-        self.tower.job_blocks(k0, k1)
-
-    def tower_end(self, jid):
-        out = self.tower.job_end()
-        if self.jobs is not None:
-            self.jobs.finish(jid, out)
+def init_engine(eng, rank):
+    """iface 1 init (D: every rank with its own rank) → the engine's facts, checked against this server's interface."""
+    cfg = iface.cfg(a.model, a.table, rank, WORLD, head, cl["nccl_port"], sv["slots"], sv["context"],
+                    max(sv["chunk"], LOGIT_ROWS), LOGIT_ROWS, KV_POOL, DRAFT, os.environ.get(names.env("LINKS"), ""),
+                    model.init_extra(S))
+    facts = eng.init(cfg)
+    try:
+        iface.check_facts(facts, WORLD)
+    except RuntimeError as e:
+        qlog.fail("engine", str(e))
+    return facts
 
 
 def close_engine(eng, who):
@@ -139,34 +181,22 @@ def close_engine(eng, who):
     t.cancel()
 
 
-# ---- rank 1 ------------------------------------------------------------------------------------------------------
-if a.rank == 1:
-    sock = link.accept(peer, cl["link_port"])
-    calls = link.reader(link.hello(sock, 1, digest()))
-    link.report(sock, mem_available_gib, MEM_POLL_S)  # rank 0's memory watch
-    eng = load_engine(1)
-    eng.init(a.model, a.table, 1, head, sv["slots"], sv["context"], sv["chunk"], mtp=True, port=cl["nccl_port"],
-             yarn_factor=float(md["yarn_factor"]), yarn_ramp=md["yarn_ramp"], checkpoints=sv["checkpoints"],
-             kv_pool=sv["kv_pool"])
-    vs = S["vision"]
-    tower = None
-    if vs["enabled"]:  # this rank's half of the vision tower: its peak taken now (with rank 0); its slices then come
-        # in the command stream with the engine's calls
-        from vision_tower import TP, Tower
-        t0 = time.time()
-        tower = Tower(a.model, "cuda", tp=TP.connect(1, head, peer, None, cl["nccl_port"] + 2))
-        peak, dt = tower.profile()
-        qlog.ok("vision", f"rank 1 · tower half {tower.nbytes() / 2**30:.2f} GiB · peak {peak:.1f} GiB held · "
-                          f"{time.time() - t0:.1f} s")
-    n = link.replay(Calls(eng, tower), calls)
+# ---- the workers (rank 1 … world − 1) -----------------------------------------------------------------------------
+if a.rank > 0:
+    sock = link.accept(peers[a.rank - 1], cl["link_port"])
+    calls = link.reader(link.hello(sock, a.rank, digest()))
+    eng = load_engine(a.rank)
+    init_engine(eng, a.rank)
+    # (model.INIT_CALLS, draft_init, then kv_pool_init come from rank 0 as its first calls)
+    n = link.replay(model.wrap(eng, a.rank, S) if WRAP else eng, calls)
     close_engine(eng, "serve")
-    qlog.ok("serve", f"rank 1 stopped · {n:,} engine calls")
+    qlog.ok("serve", f"rank {a.rank} stopped · {n:,} engine calls")
     sys.stdout.flush()
     os._exit(0)
 
 # ---- rank 0 ------------------------------------------------------------------------------------------------------
 # signals go to one waiting thread, never into the middle of an engine call; threads made later inherit this mask.
-# (Rank 1 keeps the default: a signal ends it at once.)
+# (The workers keep the default: a signal ends them at once.)
 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
 import uvicorn  # noqa: E402
 
@@ -213,56 +243,58 @@ def on_signal():
 
 threading.Thread(target=on_signal, daemon=True, name="signals").start()
 
-sock = link.connect(peer, cl["link_port"])
-mw = MemWatch(sv["memory_floor_gib"])  # both nodes' MemAvailable (rank 1's comes over the link)
-link.watch(sock, closing, peer_gone, link.hello(sock, 0, digest()), mw.peer)
+socks = link.connect_all(peers, cl["link_port"])
+link.hello(socks, 0, digest())
+link.watch(socks, closing, peer_gone)
 
 from chat import Chat  # noqa: E402
-from scheduler import Scheduler  # noqa: E402
+from scheduler import Scheduler, VerifyCost  # noqa: E402
 
 eng = load_engine(0)
-eng.init(a.model, a.table, 0, head, sv["slots"], sv["context"], sv["chunk"], mtp=True, port=cl["nccl_port"],
-         yarn_factor=float(md["yarn_factor"]), yarn_ramp=md["yarn_ramp"], checkpoints=sv["checkpoints"],
-         kv_pool=sv["kv_pool"])
-chat = Chat(a.model)
-vs = S["vision"]
-mf = None
-if vs["enabled"]:  # the vision tower over both ranks; its peak held (profile) before the KV pool takes the rest
-    from media import MediaFront
-    from vision_tower import TP
+facts = init_engine(eng, 0)
+chat = Chat(a.model, bool(sv["plain_specials"]))
+m = link.Mirror(model.wrap(eng, 0, S) if WRAP else eng, socks)
+for f in model.INIT_CALLS:  # MODEL: extra engine calls after init (both ranks)
     t0 = time.time()
-    mf = MediaFront(vs, a.model, chat.tok, tp=TP.connect(0, head, peer, None, cl["nccl_port"] + 2))
-    qlog.ok("vision", f"tower over 2 ranks · {mf.tower.nbytes() / 2**30:.2f} GiB here · peak {mf.peak_gib:.1f} GiB held "
-                      f"(largest picture and video with the embeddings' room, {mf.profile_s:.1f} s) · {time.time() - t0:.1f} s · up to "
-                      f"{vs['max_items']} images / videos and {vs['max_media_tokens']:,} media tokens per request · "
-                      f"{vs['max_concurrent']} decoded at a time · URLs {'on' if vs['fetch_urls'] else 'off (data: only)'}")
-m = link.Mirror(Calls(eng, mf.tower, mf.jobs) if mf else eng, sock)
-if sv["kv_pool"]:  # both ranks (rank 1 replays the call): the same number of chunks from the smaller room (the vision
-    # tower's memory, embeddings included, is already held)
-    m.kv_pool_init(float(sv["memory_free_gib"]), 0.0, float(sv["kv_pool_gib"]))
-sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], sv["draft_depth"], think_end=chat.think_end,
-                  loop_guard=S["thinking"]["loop_guard"], im_start=chat.im_start, checkpoints=sv["checkpoints"],
-                  kv=eng if sv["kv_pool"] else None, output_reserve=sv["output_reserve"],
-                  tower_jobs=mf.jobs if mf else None, decode_chunk=sv["decode_chunk"],
-                  copy=dc["copy"] and eng.patch_on("copy_draft"),
-                  copy_rows=dc["copy_rows"], copy_match=dc["copy_match"])
-mw.attach(sched)
-mw.start()
-front.app = build(chat, sched, sv["served_name"], sv["context"], sched.depth, S["thinking"], sv["plain_specials"], mf,
-                  default_max=sv["max_tokens"])
+    getattr(m, f)()
+    qlog.ok("engine", f"{f} · {time.time() - t0:.0f} s")
+if BLOCK:
+    t0 = time.time()
+    m.draft_init(model.DRAFTER, model.draft_args(S))  # the drafter on every rank
+    vl = (model.verify_note(S) if hasattr(model, "verify_note")  # MODEL: the drafter's own verify rule, in words
+          else "verify lengths by cost (P230)" if settings.patch_on(eng, "verify_cost") else "every one verified")
+    qlog.ok("engine", f"drafter · {BLOCK} drafts a round, {vl} · {time.time() - t0:.0f} s")
+from kvguard import KvGuard  # noqa: E402
+# P125: last thing before serving (after draft_init when the server drafts): every rank runs the serving paths once
+# (with draft rounds: logit_rows = slots × (block + 1) ≥ 2 · slots), so their lazy allocations are taken, then the pool
+# takes the room left (the same chunk count on all)
+if KV_POOL:  # (the binding's kv_pool_init(reserve_gib, max_gib, warm); positional: the link forwards no keywords)
+    m.kv_pool_init(float(sv["memory_free_gib"]), float(sv["kv_pool_gib"]), True)
+kv = KvGuard(eng, sv["context"], sv["output_reserve"], float(sv["memory_floor_gib"]), WORLD, MEM_FIELD)
+sched = Scheduler(m, chat.eos, sv["slots"], sv["context"], sv["chunk"], think_end=chat.think_end,
+                  loop_guard=S["thinking"]["loop_guard"], block=BLOCK, kv=kv,
+                  checkpoints=sv["checkpoints"], checkpoint_every=sv["checkpoint_every"],
+                  prefill_marks=bool(sv["prefill_marks"]), copy=COPY and settings.patch_on(eng, "copy_draft"),
+                  copy_rows=dc["copy_rows"], copy_match=dc["copy_match"], decode_chunk=sv["decode_chunk"],
+                  prob_drafts=bool(model.PROB_DRAFTS), msg_start=chat.msg_start,
+                  vcost=VerifyCost(BLOCK, dc["verify_ms"], dc["draft_ms"]) if BLOCK and settings.patch_on(eng, "verify_cost")
+                  else None)
+SERVED = sv["served_name"] or names.SERVED  # the model name in the API (empty setting: plus.toml served)
+front.app = build(chat, sched, SERVED, kv.max_tokens(), S["thinking"], int(sv["max_tokens"]))
 d = chat.defaults
-pieces = f" (pieces of {sched.dchunk:,} while replies run)" if sched.dchunk else ""
-qlog.ok("serve", f"http://{sv['host']}:{sv['port']}/v1 · {sv['served_name']} · {sv['slots']} slots × "
-                 f"{sv['context'] // 1024}K · chunk {sv['chunk']}{pieces} · MTP depth {sv['draft_depth']}"
-                 f"{' · copy ≤ ' + str(dc['copy_rows']) + ' rows' if sched.copy else ''} · default sampling "
-                 f"T {d['temperature']} · top_k {d['top_k']} · top_p {d['top_p']}")
+pool = (f"KV pool {kv.total * 2 / 1024:.1f} GiB · ≤ {kv.max_tokens():,} tokens a request" if kv.pool else
+        f"{sv['context'] // 1024}K each")
+qlog.ok("serve", f"http://{sv['host']}:{sv['port']}/v1 · {SERVED} · {sv['slots']} slots · {pool} · "
+                 f"chunk {sv['chunk']} · {str(BLOCK) + ' drafts a round' if BLOCK else 'plain decoding'}"
+                 f"{' · copy ≤ ' + str(dc['copy_rows']) + ' rows' if sched.copy else ''} · default "
+                 f"sampling T {d['temperature']} · top_k {d['top_k']} · top_p {d['top_p']}")
 front.state = "ready"
 
 sched.run()  # returns after a drain
 front.state = "stopped"
 time.sleep(0.5)  # the last chunks of cut requests
 closing.set()
-m.close()  # rank 1 closes its engine and exits
+m.close()  # the workers close their engines and exit
 close_engine(eng, "serve")
 st = sched.stats
 qlog.ok("serve", f"stopped · {st['requests']:,} requests served")

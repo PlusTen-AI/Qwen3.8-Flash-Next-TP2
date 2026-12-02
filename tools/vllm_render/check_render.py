@@ -11,7 +11,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path[:0] = [os.path.join(ROOT, "server"), os.path.join(ROOT, "tools")]
-from chat import Chat, normalize_messages, normalize_tools, thinking_mode  # noqa: E402
+from qwen_chat import Chat, normalize_messages, normalize_tools, thinking_mode  # noqa: E402
 
 C = Chat(sys.argv[1] if len(sys.argv) > 1 else "/models/Qwen3.8-Flash-Next-FP4-Local")
 cases = json.load(open(os.path.join(HERE, "render_cases.json")))

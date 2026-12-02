@@ -14,8 +14,8 @@ returns text. Then tell the person the URL, the model name (`Qwen/Qwen3.8-Flash-
 - **Ask before you touch anything that is not this repo.** Other containers, GPU processes, ports, files outside the
   repo folder and the checkpoint folder: report them and let the person decide. Never stop another workload to make
   room on your own. Never delete a checkpoint folder.
-- **Settings go in `serve.local.toml`** (git ignores it). Do not edit `serve.toml`. Do not put an API key on a command
-  line; it goes in `serve.local.toml` or `Q38_SERVER_API_KEY`.
+- **Settings go in `serve.local.toml`** (git ignores it). Do not edit `serve.toml` or `serve.model.toml`. Do not put an
+  API key on a command line; it goes in `serve.local.toml` or `Q38_SERVER_API_KEY`.
 - **Long steps are normal.** The first image build takes 10–30 min, the engine's first build a few minutes, a
   checkpoint download ~96 GiB. Run them in the background and follow the output; do not cancel them for being slow.
 - **Say what you measured and what you assumed.** Do not report success before the checks below pass.
@@ -73,8 +73,8 @@ worker_addr = ["10.0.0.2"]         # the worker's CX7 address from step 2
 weights = "/path/to/Qwen3.8-Flash-Next-FP4-Local"   # the same path on both machines
 ```
 
-Every other setting (port, API key, slots, context) is in `serve.toml` with its default and a comment; copy only what
-differs into `serve.local.toml`, under the same `[section]`.
+Every other setting (port, API key, slots, context) is in `serve.toml` or `serve.model.toml` with its default and a
+comment; copy only what differs into `serve.local.toml`, under the same `[section]`.
 
 Checkpoint missing: download it (`HF_TOKEN` is used if set). It fetches `nvidia/Qwen3.8-Flash-Next-FP4-Local` at its
 pinned commit (`b9ce18a6`); `paths.weights` must be an empty or new folder for it.
@@ -103,11 +103,12 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | Line | Fix |
 | --- | --- |
 | `settings` | `worker` or `weights` not set in `serve.local.toml` |
+| `model` | `cluster.world` is not 2: this engine runs on two machines; remove `world` / `nodes` from `serve.local.toml` |
 | `ssh` | key login or Python ≥ 3.11 on the worker: report to the person |
 | `link` (or a `[link]` error) | the worker address, the subnet, or the MTU ping on a rail failed: recheck step 2 |
 | `docker <node>` | Docker for this user or the NVIDIA Container Toolkit missing on that machine: report |
 | `GPU <node>` | another GPU process, or under ~100 GiB available: report what holds it; ask before anything is stopped |
-| `ports <node>` | 8888 or the cluster ports (29611–29613 on the head, 29650 on the worker) are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port`) in `serve.local.toml` |
+| `ports <node>` | 8888 or the cluster ports (29611–29612 on the head, 29650 on the worker) are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port`) in `serve.local.toml`. The vision tower also takes `nccl_port` + 2 (29613) on the head; this line does not check it |
 | `weights` | missing, or not the same files on both machines: `./start.sh download` copies the head's to the worker |
 | `server` / `idle CPU` | the server is already running (a note); an idle server above 3% CPU: report it |
 
@@ -134,8 +135,8 @@ curl -s http://127.0.0.1:8888/v1/chat/completions -H 'Content-Type: application/
 python3 checks/server_check.py http://127.0.0.1:8888/v1 --only smoke     # every line ok, exit code 0
 ```
 
-With an API key, add `-H "Authorization: Bearer $KEY"` to the chat request (`/health` stays open).
-`checks/server_check.py` sends no key, so with a key set the curl calls are the check.
+With an API key, add `-H "Authorization: Bearer $KEY"` to the chat request and `--key "$KEY"` to `server_check.py`
+(`/health` stays open).
 
 ## 7. Hand over
 
@@ -145,9 +146,9 @@ Tell the person:
   (`nvidia/Qwen3.8-Flash-Next-FP4-Local`).
 - Context: 655,360 tokens a request (set this as the context length in agent clients; up to 1,048,576 with
   `server.context`); a request without `max_tokens` may write up to 131,072.
-- Thinking is on by default. `reasoning_effort`: `none` = off; `minimal` / `low` = low; `medium` = medium; `high` /
-  `xhigh` / `max` or not sent = xhigh (the template's top level). No thinking budget by default (a request's
-  `thinking_token_budget` sets one). The reasoning comes back as `reasoning` (also `reasoning_content`).
+- Thinking is on by default. `reasoning_effort`: `none` / `no_think` = off; `minimal` / `low` = low; `medium` =
+  medium; `high` / `xhigh` / `max` or not sent = xhigh (the template's top level). No thinking budget by default (a
+  request's `thinking_token_budget` sets one). The reasoning comes back as `reasoning` (also `reasoning_content`).
 - Images and video: `image_url` / `video_url` parts in user messages as `data:` URLs (`http(s)://` only with
   `vision.fetch_urls`); up to 32 a request.
 - Up to 8 requests are served at once; more wait in line.
@@ -159,7 +160,10 @@ Tell the person:
 
 - **Update:** `git pull --ff-only && ./start.sh restart`. A changed `docker/Dockerfile` means a new image tag, built
   at that start; the old tag stays until the person removes it (`docker image ls qwen38-plus` on both machines).
+  From 0.1.7: its `serve.local.toml` keeps working (`server.draft_depth` / `server.kv_pool` are read as
+  `decode.drafts` / `patches.kv_pool`); the first start after the update compiles the engine and makes the tensor
+  table again (a few minutes; the image tag stays the same).
 - **Remove:** `./stop.sh`, then on both machines `docker rmi` the `qwen38-plus` tags and delete the repo folder (its
   `.work/` holds the build, the tensor table and the logs). Ask before deleting the checkpoint.
-- **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md) and
-  [CHANGELOG.md](CHANGELOG.md) first.
+- **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md),
+  [docs/iface.md](docs/iface.md) and [CHANGELOG.md](CHANGELOG.md) first.

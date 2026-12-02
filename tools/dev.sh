@@ -1,28 +1,44 @@
-#!/bin/bash
-# dev.sh — (Mac, development, this site only — not part of the public recipe) reach the nodes and drive ./start.sh on
-# the head. Sourced: defines `on C|D <cmd>` and HEAD_REPO. Run: tools/dev.sh start|restart|stop|status|logs [args]
-# — start/restart run tools/preflight.sh (site guards: llama-swap, other containers, GPUs idle) and tools/sync.sh
-# first. Engine switches set here (Q38_PATCHES, Q38_DRAFT_LM, …) are passed on.
+# dev.sh — (Mac, development, this site only — not part of the public recipe) reach the nodes. Sourced: defines
+# `on A|B <cmd>` (A = the head, B = the worker, reached through the head; the pair's own letters work too, e.g. on C|D
+# for a C–D site), to_head <cmd> (ssh to the head, stdin passed on), hsync <rsync args> (rsync with the head as
+# $HEAD:path), HN / WN (the head's / worker's letter for messages) and HEAD_REPO, and the engine's names
+# (tools/names.sh: N_SHORT, N_ENV, …, penv). site.local.sh PAIR (AB | CD) names the pair; JUMP (optional) is a host
+# this machine reaches that reaches the head (a pair not reachable from here directly) — empty: the head directly.
+. "$(dirname "${BASH_SOURCE[0]}")/names.sh"
 _SITE="$(dirname "${BASH_SOURCE[0]}")/site.local.sh"  # this site's addresses (git ignores it; see site.local.sh.example)
 [ -f "$_SITE" ] || { echo "$_SITE missing — copy tools/site.local.sh.example to tools/site.local.sh and fill it in" >&2; exit 1; }
 . "$_SITE"
+PAIR=${PAIR:-AB}; JUMP=${JUMP:-}
+[[ $PAIR =~ ^[A-Z][A-Z]$ ]] || { echo "$_SITE: PAIR=$PAIR (two node letters, e.g. AB or CD)" >&2; exit 1; }
+HN=${PAIR:0:1}; WN=${PAIR:1:1}
 HEAD_REPO=$WORK/src
-# on C|D <cmd>: run on the head (C) or the worker (D), through the jump host when there is one
-on() { local h; case $1 in C) h=$HEAD;; D) h=$WORKER;; *) h=$1;; esac
-  if [ -n "$JUMP" ]; then ssh -o BatchMode=yes "$JUMP" "ssh -o BatchMode=yes $h $(printf %q "$2")"; else ssh -o BatchMode=yes "$h" "$2"; fi; }
-pass_env() { local v e=""; for v in Q38_CONTAINER Q38_COMMIT Q38_PATCHES Q38_RDMA_INIT Q38_DRAFT_LM Q38_RDMA_TIMEOUT_S CUDA_LAUNCH_BLOCKING NCCL_DEBUG Q38_TEST_KV_NOGROW; do
+to_head() {
+  if [ -n "$JUMP" ]; then ssh -o BatchMode=yes "$JUMP" "ssh -o BatchMode=yes $HEAD $(printf %q "$1")"
+  else ssh -o BatchMode=yes "$HEAD" "$1"; fi; }
+hsync() {
+  if [ -n "$JUMP" ]; then rsync -e "ssh -o BatchMode=yes $JUMP ssh -o BatchMode=yes" "$@"; else rsync "$@"; fi; }
+on() { case $1 in
+    A|"$HN") to_head "$2" ;;
+    B|"$WN") to_head "ssh -n -o BatchMode=yes $WORKER $(printf %q "$2")" ;;
+    *) echo "on A|B <cmd> (or $HN|$WN)" >&2; return 2 ;;
+  esac; }
+pass_env() { local v e=""; for v in ${N_ENV}_CONTAINER ${N_ENV}_COMMIT ${N_ENV}_PATCHES ${N_ENV}_SYNC ${N_ENV}_RDMA_INIT \
+  ${N_ENV}_RDMA_TIMEOUT_S CUDA_LAUNCH_BLOCKING NCCL_DEBUG; do
   [ -n "${!v:-}" ] && e="$e $v=$(printf %q "${!v}")"; done; echo "$e"; }
+# Run: tools/dev.sh start|restart|stop|status|logs [args] — drives ./start.sh on the head as the development server
+# (container <container>-dev, so a deployed <container> is never touched from here); start/restart run
+# tools/preflight.sh (site guards) and tools/sync.sh first. Engine switches set here (XX_PATCHES, …) are passed on.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -uo pipefail
   cd "$(dirname "$0")/.." && . tools/qlog.sh
-  Q38_COMMIT="$(git rev-parse --short HEAD 2>/dev/null)$(git diff --quiet HEAD 2>/dev/null || echo ' +modified')"
-  Q38_CONTAINER=qwen38-tp2-plus-dev  # the deployed server (started by the model proxy) is qwen38-tp2-plus — never touched from here
+  printf -v "${N_ENV}_COMMIT" '%s' "$(git rev-parse --short HEAD 2>/dev/null || echo no-commit)$(git diff --quiet HEAD 2>/dev/null || echo ' +modified')"
+  printf -v "${N_ENV}_CONTAINER" '%s' "$N_CONTAINER-dev"
   cmd=${1:-}; shift
   case "$cmd" in
-    start) tools/preflight.sh ${Q38_PRE:-} || exit 1; tools/sync.sh || exit 1 ;;
+    start) tools/preflight.sh $(penv PRE) || exit 1; tools/sync.sh || exit 1 ;;
     restart) tools/preflight.sh --allow-own || exit 1; tools/sync.sh || exit 1 ;;
     stop|status|logs) ;;
     *) bad dev "usage: tools/dev.sh start|restart|stop|status|logs [args]" ;;
   esac
-  on C "cd $HEAD_REPO && env $(pass_env) ./$([ "$cmd" = stop ] && echo stop.sh || echo "start.sh $cmd") ${*:+$(printf '%q ' "$@")}"
+  on A "cd $HEAD_REPO && env $(pass_env) ./$([ "$cmd" = stop ] && echo stop.sh || echo "start.sh $cmd") ${*:+$(printf '%q ' "$@")}"
 fi

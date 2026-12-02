@@ -15,7 +15,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(ROOT, "tools")]
-from chat import Parser  # noqa: E402
+from qwen_chat import Parser  # noqa: E402
 
 G = json.load(open(os.path.join(ROOT, "tools", "vllm_render", "stream_vllm.json")))
 CASES = {c["name"]: c for c in json.load(open(os.path.join(ROOT, "tools", "vllm_render", "stream_cases.json")))}

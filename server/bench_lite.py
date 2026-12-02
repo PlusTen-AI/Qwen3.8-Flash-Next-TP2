@@ -1,10 +1,8 @@
 """Bench-like measurement against the running server (stdlib only; from the Mac): python3 server/bench_lite.py [URL]
-Mirrors the bench's settings (llm docs bench §3–§4): thinking on (reasoning_effort unset → xhigh, the template's top
-level), no sampling values sent (server defaults), seed 1 (1..n at once), answers run to their natural end (max_tokens
-cap 8192).
-  decode 1 … 4 at once — n cold prompts of ≈ --ctx tokens (a fixed document + one question) sent at once and written to
-                          their end; decode tok/s per stream = completion tokens after the first one / time after the
-                          first token; the reading = n × prompt tokens / the slowest first token; rounds from /metrics
+Mirrors the bench's settings (llm docs bench §3–§4): thinking on (reasoning_effort unset → high, the template's default), no sampling values
+sent (server defaults), seed 1 (1..n at once), answers run to their natural end (max_tokens cap 8192).
+  decode 1 … 4 at once — context ≈ --ctx tokens (a fixed document + one question), decode tok/s per stream = completion
+                          tokens after the first one / time after the first token; decode steps from /metrics
   read                  — cold prompts of --read tokens, max_tokens 1 → prompt tokens / time to first token
   next turn             — that conversation + ≈7K new tokens, max_tokens 1 → seconds to first token, reuse %
   together              — the bench's n at once (bench §4.1): n cold --read conversations read first (max_tokens 1), then
@@ -12,7 +10,7 @@ cap 8192).
                           the next request (same prompt, seed + k·n) so n stay writing; window = the last stream's first
                           token + --window s, then the streams are closed (at that time, whether or not a line is
                           arriving); tokens = /metrics generation counter delta / window (plus the server's
-                          per-batch-size round counters); then how long the server takes to stop (bench: within 5 s)
+                          per-batch-size decode step counters); then how long the server takes to stop (bench: within 5 s)
   agent                 — the bench's One agent order (bench §5): a cold --read prompt written to its natural end
                           (read = prompt tokens / time to first token, solo decode tok/s at that context), then right
                           after the answer the next turn (same conversation + ≈7K new tokens, max_tokens 1)
@@ -66,32 +64,25 @@ def metrics():
     for line in urllib.request.urlopen(BASE.rsplit("/v1", 1)[0] + "/metrics", timeout=10).read().decode().splitlines():
         if line and not line.startswith("#"):
             k, v = line.rsplit(" ", 1)
-            m[k if k.startswith("q38_") else k.split("{")[0]] = float(v)
+            m[k if not k.startswith("vllm:") else k.split("{")[0]] = float(v)  # the engine's own: labels kept
     return m
 
 
 def rounds(d):
-    """per (sequences, depth) from /metrics deltas: rounds, tokens per sequence-round, ms inside spec_round, ms between
-    round starts (no prefill chunk in between)"""
-    keys = sorted({k.split("{")[1] for k in d if k.startswith("q38_round_rounds")})
+    """per batch size from /metrics deltas: decode steps, ms inside the step, ms between step starts (no prefill chunk
+    in between)"""
+    keys = sorted({k.split("{")[1] for k in d if "_decode_steps_total{" in k})
+    pre = next((k.split("decode_steps_total{")[0] for k in d if "_decode_steps_total{" in k), "")  # <short>_
     out = []
     for lab in keys:
-        g = lambda n: d.get(f"q38_round_{n}_total{{{lab}", 0)  # noqa: E731
-        n = g("rounds")
+        g = lambda n: d.get(f"{pre}decode_{n}_total{{{lab}", 0)  # noqa: E731
+        n = g("steps")
         if n < 1:
             continue
         B = int(lab.split('"')[1])
-        wall = g("wall_ms") / g("wall_rounds") if g("wall_rounds") else float("nan")
-        out.append(f"B={B} k={lab.split(chr(34))[3]} {int(n)} rounds · {g('tokens') / n / B:.2f} tokens · engine "
-                   f"{g('engine_ms') / n:.1f} ms · interval {wall:.1f} ms")
+        wall = g("wall_ms") / g("wall_steps") if g("wall_steps") else float("nan")
+        out.append(f"B={B} {int(n)} steps · engine {g('engine_ms') / n:.1f} ms · interval {wall:.1f} ms")
     return " | ".join(out)
-
-
-def per_round(d):
-    """tokens a round (1 + accepted / drafts) and accepted drafts % from the speculative-decoding counters"""
-    rn, dr = d.get("vllm:spec_decode_num_drafts_total", 0), d.get("vllm:spec_decode_num_draft_tokens_total", 0)
-    ac = d.get("vllm:spec_decode_num_accepted_tokens_total", 0)
-    return f"accept {100 * ac / dr:.0f}% · {1 + ac / rn:.2f} tokens/round" if dr and rn else "no rounds"
 
 
 def stream(messages, max_tokens, seed, out, i):
@@ -151,14 +142,11 @@ if "decode" in a.only:
     for n in [int(x) for x in a.streams.split(",") if x]:
         out, d, _ = run(n, a.ctx, a.cap)
         rates = [(o["usage"]["completion_tokens"] - 1) / (o["end"] - o["first"]) for o in out]
-        slow = max(o["first"] - o["t0"] for o in out)
         say(f"decode {n} at once", f"input {out[0]['usage']['prompt_tokens']:,} · output "
                                    f"{', '.join(str(o['usage']['completion_tokens']) for o in out)} · "
                                    f"per stream {', '.join(f'{x:.1f}' for x in rates)} tok/s · "
-                                   f"total {sum(rates):.1f} tok/s · {per_round(d)}")
-        say(f"read {n} at once", f"slowest first token {slow:.1f} s → "
-                                 f"{sum(o['usage']['prompt_tokens'] for o in out) / slow:,.0f} tok/s total")
-        say(f"rounds {n} at once", rounds(d))
+                                   f"total {sum(rates):.1f} tok/s")
+        say(f"steps {n} at once", rounds(d))
 if "read" in a.only:
     out, d, msgs = run(1, a.read, 1)
     o = out[0]
@@ -180,8 +168,7 @@ if "agent" in a.only:
     pt, ct = u["prompt_tokens"], u["completion_tokens"]
     say("agent read", f"input {pt:,} · first token {o['first'] - o['t0']:.2f} s → "
                       f"{pt / (o['first'] - o['t0']):,.0f} tok/s")
-    say("agent write", f"context {pt // 1024}K · output {ct:,} · {(ct - 1) / (o['end'] - o['first']):.1f} tok/s · "
-                       f"{per_round(d)}")
+    say("agent write", f"context {pt // 1024}K · output {ct:,} · {(ct - 1) / (o['end'] - o['first']):.1f} tok/s")
     conv = msgs[0] + [{"role": "assistant", "content": "I read it."},
                       {"role": "user", "content": text(7000, "turn2") + "\n\nNow compare this new part with the first one."}]
     out2 = [None]
@@ -278,9 +265,8 @@ if "together" in a.only:
     d = {k: m1.get(k, 0) - m0.get(k, 0) for k in m1}
     gen = d.get("vllm:generation_tokens_total", 0)
     say(f"together write {n}", f"window {a.window:.0f} s (first-token spread {start - min(first):.1f} s) · generated "
-                               f"{int(gen):,} tokens → {gen / a.window:.1f} tok/s total · {sum(reqs)} requests · "
-                               f"{per_round(d)}")
-    say(f"together rounds {n}", rounds(d))
+                               f"{int(gen):,} tokens → {gen / a.window:.1f} tok/s total · {sum(reqs)} requests")
+    say(f"together steps {n}", rounds(d))
     (say if idle - 0.5 <= 5 else warn)(f"together close {n}", f"server stops {max(idle - 0.5, 0):.1f} s after the "
                                                               f"close (bench: within 5 s)")
 
@@ -302,7 +288,9 @@ if "items" in a.only:
             m1 = metrics()
             d = {k: m1.get(k, 0) - m0.get(k, 0) for k in m1}
             rates = [(o["usage"]["completion_tokens"] - 1) / (o["end"] - o["first"]) for o in out]
+            dr, ac = d.get("vllm:spec_decode_num_draft_tokens_total", 0), d.get("vllm:spec_decode_num_accepted_tokens_total", 0)
+            rn = d.get("vllm:spec_decode_num_drafts_total", 0)
+            acc = f" · accept {100 * ac / dr:.0f}% · {1 + ac / rn:.2f} tokens/round" if dr and rn else ""
             say(f"{tid} {n} at once", f"context {out[0]['usage']['prompt_tokens']:,} · output "
                                       f"{', '.join(str(o['usage']['completion_tokens']) for o in out)} · per stream "
-                                      f"{', '.join(f'{x:.1f}' for x in rates)} · together {sum(rates):.1f} tok/s · "
-                                      f"{per_round(d)}")
+                                      f"{', '.join(f'{x:.1f}' for x in rates)} · together {sum(rates):.1f} tok/s{acc}")

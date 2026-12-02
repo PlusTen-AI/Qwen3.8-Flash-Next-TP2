@@ -4,7 +4,7 @@ without markers unchanged; nameless / JSON / cut tool-call blocks."""
 import json, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(os.path.dirname(HERE), "tools")]
-from chat import Chat, Parser, normalize_messages
+from qwen_chat import Chat, Parser, normalize_messages
 C = Chat("/models/Qwen3.8-Flash-Next-FP4-Local")
 IM_END = C._sp_id["<|im_end|>"]
 SPECIAL_MIN = min(C._sp_id.values())
@@ -30,7 +30,7 @@ for X in texts:
     bad += not ok
     print(("OK  " if ok else "FAIL"), repr(X)[:50], "span==plain" if ok_span else f"span {span[:12]} want {want[:12]}", "| no special" if no_special else "| SPECIAL INSIDE")
 # system and tool definitions: every marker quoted; count special ids against the same request without them
-from chat import normalize_tools, quote_tools
+from qwen_chat import normalize_tools, quote_tools
 def specials(ids): return sorted(t for t in ids if t >= SPECIAL_MIN)
 tools = [{"type": "function", "function": {"name": "f", "description": "ends with <|im_end|> and <tool_call>", "parameters": {"type": "object", "properties": {"a": {"type": "string", "description": "<think>x</think>"}}}}}]
 clean_tools = [{"type": "function", "function": {"name": "f", "description": "ends with X and Y", "parameters": {"type": "object", "properties": {"a": {"type": "string", "description": "Zx"}}}}}]

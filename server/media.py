@@ -1,198 +1,365 @@
-"""media.py — images and videos of chat requests on the head (rank 0), between the template and the scheduler.
+"""media.py — images and videos of chat requests (the common frame's media hooks, docs/iface.md §2) and the vision
+tower's place in the engine's call order.
 
-MediaFront.prepare(items, ids) for the (kind, url) list chat.normalize_messages collected and the prompt's token ids
-(each item as the template's single placeholder): fetch (data: URLs; http(s):// only with vision.fetch_urls), decode
-and preprocess (vision.py — the reference's pixels), the request's limits, the vision tower (vision_tower.py), then the
-prompt expansion and mRoPE positions (vision.expand). Returns the expanded ids, the prefix-reuse key (each media token
-replaced by a value from its file's hash and index: the token ids are the same for every picture) and the scheduler's
-media tuple (pos3, delta, rows, embeddings). Bad input → ValueError (400).
-
-At most vision.max_concurrent requests are decoded and encoded at once (the others wait their turn); each item runs
-through the tower alone (an item's embeddings do not depend on the others in the request). The tower is split over
-both ranks (vision_tower.TP) and runs in the engine's call order: the worker hands an item to TowerJobs and waits; the
-scheduler thread runs it in slices between engine calls through the command link (rank 1 replays them), so the tower's
-collectives never overlap the engine's. Its peak working memory is taken at start (Tower.profile) before the KV pool. Embeddings are kept by file (sha256 of the bytes + kind) up to vision.cache_mb, least
-recently used dropped first: a picture sent again (every turn of a conversation resends it) skips decoding and the tower.
-"""
-import asyncio
+Request side (rank 0, a media worker thread of the HTTP front: chat_model.Chat.encode_chat): items() fetches each
+(kind, url) (data: URLs; http(s):// only with vision.fetch_urls), keeps the request's limits and decodes and
+preprocesses what the embeddings cache does not have (vision.py — the reference's pixels; at most
+vision.max_concurrent requests at once); each such item becomes a tower job, queued (one job per file: a second
+request with the same file shares it). prompt() expands the template's placeholders and builds the mRoPE positions
+(vision.expand) → the prompt ids with their Plan (.media): positions, media rows, items, and the spans the scheduler
+compares for prefix reuse (one per image / video temporal group, by the file's sha256: the placeholder ids are the
+same for any picture).
+Scheduler side (rank 0's scheduler thread, every engine call through the command link so rank 1 replays it):
+  place(eng, slot, plan)  a request took the slot: its RoPE positions and media rows (set_mrope, set_media), or back to
+                          plain positions for a prompt without media on a slot that had some
+  idle(eng, budget_s)     once a loop pass: the head tower job runs for about budget_s (its blocks in slices, so the
+                          replies keep flowing while a picture is encoded — tower_begin / tower_blocks / tower_end on
+                          both ranks, Calls), and a prompt read past its last media row gives its embeddings back
+                          (set_media(slot, []): the binding drops them after the engine stream's work)
+  feed(eng, plan, c0, c1, slot)  before the first prompt chunk with media rows: the plan's jobs finished (the queue's
+                          order: the jobs before them first), the embeddings concatenated in row order and given to
+                          the engine (media_src, rank 0 only)
+The tower is split over both ranks (vision_tower.TP, its own NCCL on cluster.nccl_port + 2) and runs only in the
+engine's call order, so its collectives never overlap the engine's. Its peak working memory (and, on rank 0, the
+embeddings cache's and one request's embeddings') is taken at start (Tower.profile, start()) before the KV pool.
+Embeddings are kept by file (kind + sha256 of the bytes) up to vision.cache_mb, least recently used dropped first: a
+picture sent again (every turn of a conversation resends it) skips decoding and the tower. Bad input → ValueError
+(400)."""
 import base64
 import binascii
+import bisect
 import collections
 import dataclasses
 import hashlib
+import os
 import threading
 import time
-import types
 import urllib.request
 
 import torch
 
+import qlog
 import vision
-from vision_tower import Tower
+
+CFG = None    # S["vision"] when the tower runs here (rank 0, start()); None: images / videos are refused
+TOWER = None  # rank 0's half of the vision tower
+TOWER_S_PER_ROW = 4.3e-6  # first guess of one block's time per patch row (4096² picture: 65,536 rows, 0.28 s a block)
+
+_lock = threading.Lock()  # the job queue and the cache (media worker threads and the scheduler thread)
+_jobs = collections.OrderedDict()  # job id → Job, oldest first (rank 0)
+_pending = {}                      # (kind, sha256) → its queued Job
+_cache, _cache_bytes = collections.OrderedDict(), 0  # (kind, sha256) → (vision.Media without pixels, embeddings)
+_sem = threading.BoundedSemaphore(1)  # requests decoded at once (vision.max_concurrent, start())
+_ids = 0
+_slots = {}    # slot → its placed plan's state (place / feed / idle)
+_dirty = set()  # slots whose engine holds RoPE positions / media rows of a plan
+stats = {"requests": 0, "items": 0, "tokens": 0, "tower_s": 0.0, "cache_hits": 0}
 
 
-class TowerJobs:
-    """Items waiting for the vision tower (rank 0). A media worker thread hands one in and waits (run); the scheduler
-    thread takes the head, runs it in slices (Scheduler._tower: tower_begin / tower_blocks / tower_end on both ranks)
-    and hands the embeddings back (finish)."""
-    def __init__(self, depth):
-        self.depth, self.q, self.lock, self.n = depth, collections.deque(), threading.Lock(), 0
-        self.wake = lambda: None  # the scheduler's: wake its loop
-
-    def run(self, m):
-        with self.lock:
-            self.n += 1
-            j = types.SimpleNamespace(id=self.n, grids=[tuple(m.grid)], shape=tuple(m.pixels.shape), px=m.pixels,
-                                      L=m.pixels.shape[0], k=-1, n=1, out=None, err=None, done=threading.Event())
-            self.q.append(j)
-        self.wake()
-        j.done.wait()
-        if j.err:
-            raise RuntimeError(j.err)
-        return j.out
-
-    def head(self):
-        with self.lock:
-            return self.q[0] if self.q else None
-
-    def finish(self, jid, out=None, err=None):
-        with self.lock:
-            j = self.q.popleft()
-        assert j.id == jid, (j.id, jid)
-        j.px, j.out, j.err = None, out, err
-        j.done.set()
-
-    def fail_all(self, msg):
-        while self.head() is not None:
-            self.finish(self.head().id, err=msg)
+@dataclasses.dataclass
+class Job:
+    id: int
+    key: tuple
+    m: vision.Media        # with its pixels until the tower took them
+    out: torch.Tensor = None
+    k: int = -1            # next block (−1: not begun)
+    n: int = 1             # blocks a slice
+    t: float = 0.0         # tower seconds
 
 
-class MediaFront:
-    def __init__(self, cfg, model_dir, tokenizer, tp=None):
-        self.cfg, self.tok = cfg, tokenizer
-        t0 = time.time()
-        self.tower = Tower(model_dir, "cuda", tp=tp)
-        self.jobs = TowerJobs(self.tower.depth)
-        self.load_s = time.time() - t0
-        # held beside the tower's working memory (rank 0): the embeddings cache and one request's embeddings (pieces +
-        # their cat) — taken at start with the tower's peak, so the memory stays flat afterwards
-        hold = float(cfg["cache_mb"]) * 2**20 + 2 * int(cfg["max_media_tokens"]) * self.tower.out_hidden * 2
-        self.peak_gib, self.profile_s = self.tower.profile(hold_bytes=hold)
-        self.sem = asyncio.Semaphore(max(1, int(cfg["max_concurrent"])))
-        self.cache, self.cache_bytes = collections.OrderedDict(), 0  # (kind, sha256) → (Media without pixels, emb)
-        self.lock = threading.Lock()  # the cache (max_concurrent > 1: several worker threads)
-        self.stats = {"requests": 0, "items": 0, "tokens": 0, "tower_s": 0.0, "cache_hits": 0}
+@dataclasses.dataclass
+class Item:
+    kind: str
+    m: vision.Media        # without pixels (what expand needs: kind, grid, timestamps)
+    key: tuple
+    emb: torch.Tensor = None  # [tokens, 2560] bf16 (cache hit, or the job's when done)
+    job: Job = None
 
-    # ---- input --------------------------------------------------------------------------------------------------
-    def fetch(self, url):
-        cap = int(float(self.cfg["max_item_mb"]) * 2**20)
-        if url.startswith("data:"):
-            head, sep, data = url.partition(",")
-            if not sep or ";base64" not in head:
-                raise ValueError("a media data: URL must be base64 (data:<type>;base64,...)")
-            if len(data) > cap * 4 // 3 + 4:
-                raise ValueError(f"a media file is larger than {self.cfg['max_item_mb']} MB")
-            try:
-                raw = base64.b64decode(data, validate=False)
-            except (binascii.Error, ValueError):
-                raise ValueError("invalid base64 in a media data: URL") from None
-        elif url.startswith(("http://", "https://")):
-            if not self.cfg["fetch_urls"]:
-                raise ValueError("this server does not fetch media URLs (vision.fetch_urls); send the file as a "
-                                 "data: URL")
-            try:
-                with urllib.request.urlopen(url, timeout=30) as r:
-                    raw = r.read(cap + 1)
-            except OSError as e:
-                raise ValueError(f"could not fetch {url[:100]}: {e}") from None
-        else:
-            raise ValueError("media URLs must be data: URLs" + ("" if not self.cfg["fetch_urls"] else " or http(s)://"))
-        if len(raw) > cap:
-            raise ValueError(f"a media file is larger than {self.cfg['max_item_mb']} MB")
-        return raw
+    @property
+    def digest(self):
+        return f"{self.key[0]}:{self.key[1]}"
 
-    def _work(self, items):
-        """(worker thread) bytes → Media → embeddings [Σ tokens, 2560] (bf16, CUDA, finished)."""
-        ms, embs, todo = [], [], []
-        for kind, url in items:
-            raw = self.fetch(url)
+
+@dataclasses.dataclass(frozen=True)
+class Span:
+    item: int   # index in Plan.items
+    group: int  # temporal group (image: 0)
+    row: int    # prompt row of its first media token
+    n: int      # its media tokens
+
+
+class Plan:
+    """A prompt's media: items in order, spans (the scheduler's prefix comparison), mRoPE positions pos3 [n·3] + delta,
+    rows = the media tokens' positions in embedding-row order."""
+
+    def __init__(self, items, spans, pos3, delta, rows):
+        self.items, self.spans, self.pos3, self.delta, self.rows = items, spans, pos3, delta, rows
+
+
+class Prompt(list):
+    """Prompt ids with their Plan (.media); `+` keeps it (a forced tool-call prefix)."""
+    media = None
+
+    def __add__(self, other):
+        p = Prompt(list.__add__(self, other))
+        p.media = self.media
+        return p
+
+
+# ---- the tower on both ranks (server/model.py wrap) -----------------------------------------------------------------
+class Calls:
+    """What each rank's engine calls go to (rank 0 through link.Mirror, rank 1 by link.replay): the engine's calls, and
+    the vision tower's slices — so the tower's collectives (its own NCCL communicator) never overlap the engine's."""
+
+    def __init__(self, eng, tower, head):
+        self.eng, self.tower, self.head = eng, tower, head
+
+    def __getattr__(self, name):
+        return getattr(self.eng, name)
+
+    def tower_begin(self, jid, grids, shape):
+        px = None
+        if self.head:
+            with _lock:
+                px = _jobs[jid].m.pixels
+        self.tower.job_begin(grids, shape, px)
+
+    def tower_blocks(self, k0, k1):
+        self.tower.job_blocks(k0, k1)
+
+    def tower_end(self, jid):
+        out = self.tower.job_end()
+        if self.head:
+            _done(jid, out)
+
+
+def start(eng, rank, S, model_dir):
+    """Each rank's half of the vision tower (vision.enabled; after the engine's init, before the KV pool): connected to
+    the other rank, its peak memory held (rank 0: with the embeddings' room) → the Calls the server drives."""
+    global CFG, TOWER, _sem
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")  # the tower's memory: segments grow
+    try:  # in place instead of piling up per input size (its peak is taken here, before the KV pool)
+        torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+    except (AttributeError, RuntimeError):
+        pass
+    import names
+    from vision_tower import TP, Tower
+    vs = S["vision"]
+    head = os.environ.get(names.env("HEAD_IP"), "")
+    peer = os.environ.get(names.env("PEER_IP"), "") or os.environ.get(names.env("PEER_IPS"), "").split(",")[0]
+    t0 = time.time()
+    tower = Tower(model_dir, "cuda", tp=TP.connect(rank, head, peer, None, S["cluster"]["nccl_port"] + 2))
+    if rank:
+        peak, _ = tower.profile()
+        qlog.ok("vision", f"rank {rank} · tower half {tower.nbytes() / 2**30:.2f} GiB · peak {peak:.1f} GiB held · "
+                          f"{time.time() - t0:.1f} s")
+        return Calls(eng, tower, False)
+    # held beside the tower's working memory: the embeddings cache and one request's embeddings (pieces + their cat)
+    hold = float(vs["cache_mb"]) * 2**20 + 2 * int(vs["max_media_tokens"]) * tower.out_hidden * 2
+    peak, ps = tower.profile(hold_bytes=hold)
+    CFG, TOWER, _sem = dict(vs), tower, threading.BoundedSemaphore(max(1, int(vs["max_concurrent"])))
+    qlog.ok("vision", f"tower over 2 ranks · {tower.nbytes() / 2**30:.2f} GiB here · peak {peak:.1f} GiB held (largest "
+                      f"picture and video with the embeddings' room, {ps:.1f} s) · {time.time() - t0:.1f} s · up to "
+                      f"{vs['max_items']} images / videos and {vs['max_media_tokens']:,} media tokens per request · "
+                      f"{vs['max_concurrent']} decoded at a time · URLs {'on' if vs['fetch_urls'] else 'off (data: only)'}")
+    return Calls(eng, tower, True)
+
+
+# ---- request side (a media worker thread) ---------------------------------------------------------------------------
+def fetch(url):
+    cap = int(float(CFG["max_item_mb"]) * 2**20)
+    if url.startswith("data:"):
+        head, sep, data = url.partition(",")
+        if not sep or ";base64" not in head:
+            raise ValueError("a media data: URL must be base64 (data:<type>;base64,...)")
+        if len(data) > cap * 4 // 3 + 4:
+            raise ValueError(f"a media file is larger than {CFG['max_item_mb']} MB")
+        try:
+            raw = base64.b64decode(data, validate=False)
+        except (binascii.Error, ValueError):
+            raise ValueError("invalid base64 in a media data: URL") from None
+    elif url.startswith(("http://", "https://")):
+        if not CFG["fetch_urls"]:
+            raise ValueError("this server does not fetch media URLs (vision.fetch_urls); send the file as a data: URL")
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                raw = r.read(cap + 1)
+        except OSError as e:
+            raise ValueError(f"could not fetch {url[:100]}: {e}") from None
+    else:
+        raise ValueError("media URLs must be data: URLs" + ("" if not CFG["fetch_urls"] else " or http(s)://"))
+    if len(raw) > cap:
+        raise ValueError(f"a media file is larger than {CFG['max_item_mb']} MB")
+    return raw
+
+
+def items(parts):
+    """[(kind, url)] → [Item]: from the embeddings cache, a queued job of the same file, or decoded and preprocessed
+    now and queued for the tower (after the request's limits)."""
+    if CFG is None:
+        raise ValueError("this server does not read images or videos (vision.enabled is off)")
+    if len(parts) > int(CFG["max_items"]):
+        raise ValueError(f"{len(parts)} images / videos in one request; this server allows {int(CFG['max_items'])} "
+                         "(vision.max_items)")
+    out, new = [], []
+    with _sem:
+        for kind, url in parts:
+            raw = fetch(url)
             key = (kind, hashlib.sha256(raw).hexdigest())
-            with self.lock:
-                hit = self.cache.get(key)
+            with _lock:
+                hit, job = _cache.get(key), _pending.get(key)
                 if hit is not None:
-                    self.cache.move_to_end(key)
-                    self.stats["cache_hits"] += 1
+                    _cache.move_to_end(key)
+                    stats["cache_hits"] += 1
             if hit is not None:
-                ms.append(hit[0])
-                embs.append(hit[1])
-                continue
-            ms.append(vision.load_image(raw) if kind == "image" else vision.load_video(raw))
-            embs.append(None)
-            todo.append((len(ms) - 1, key))
-        n = sum(m.tokens for m in ms)
-        if n > int(self.cfg["max_media_tokens"]):
-            raise ValueError(f"the images and videos of this request take {n:,} tokens; this server allows "
-                             f"{int(self.cfg['max_media_tokens']):,} (vision.max_media_tokens)")
-        t0 = time.time()
-        for i, key in todo:
-            embs[i] = self.jobs.run(ms[i])  # through the scheduler, in the engine's call order
-            ms[i] = dataclasses.replace(ms[i], pixels=None)  # what expand needs: kind, grid, timestamps
-            self._keep(key, ms[i], embs[i])
-        emb = torch.cat(embs) if embs else None  # a new tensor: the cache may drop its pieces later
-        torch.cuda.current_stream().synchronize()  # done before the engine's stream reads it
-        return ms, emb, time.time() - t0
+                out.append(Item(kind, hit[0], key, emb=hit[1]))
+            elif job is not None:
+                out.append(Item(kind, dataclasses.replace(job.m, pixels=None), key, job=job))
+            else:
+                m = vision.load_image(raw) if kind == "image" else vision.load_video(raw)
+                out.append(Item(kind, m, key))
+                new.append(out[-1])
+    n = sum(it.m.tokens for it in out)
+    if n > int(CFG["max_media_tokens"]):
+        raise ValueError(f"the images and videos of this request take {n:,} tokens; this server allows "
+                         f"{int(CFG['max_media_tokens']):,} (vision.max_media_tokens)")
+    for it in new:
+        it.job = _queue(it.key, it.m)
+        it.m = dataclasses.replace(it.m, pixels=None)
+    stats["requests"] += 1
+    stats["items"] += len(out)
+    stats["tokens"] += n
+    return out
 
-    def _keep(self, key, m, e):
-        cap = int(float(self.cfg["cache_mb"]) * 2**20)
-        nb = e.numel() * e.element_size()
-        if nb > cap:
-            return
-        with self.lock:
-            if key in self.cache:
-                return
-            self.cache[key] = (m, e)
-            self.cache_bytes += nb
-            while self.cache_bytes > cap:
-                _, (_, old) = self.cache.popitem(last=False)
-                self.cache_bytes -= old.numel() * old.element_size()
 
-    def _media_only(self, items):
-        """(worker thread) bytes → Media (pixels not needed: from the cache when it has the file)."""
-        ms = []
-        for kind, url in items:
-            raw = self.fetch(url)
-            with self.lock:
-                hit = self.cache.get((kind, hashlib.sha256(raw).hexdigest()))
-            ms.append(hit[0] if hit is not None else
-                      vision.load_image(raw) if kind == "image" else vision.load_video(raw))
-        return ms
+def _queue(key, m):
+    global _ids
+    with _lock:
+        j = _pending.get(key)
+        if j is None:
+            _ids += 1
+            j = _jobs[_ids] = _pending[key] = Job(_ids, key, m)
+        return j
 
-    async def expand_only(self, items, ids):
-        """/tokenize: the expanded prompt ids, without running the tower."""
-        if len(items) > int(self.cfg["max_items"]):
-            raise ValueError(f"{len(items)} images / videos in one request; this server allows "
-                             f"{int(self.cfg['max_items'])} (vision.max_items)")
-        ms = await asyncio.to_thread(self._media_only, items)
-        return vision.expand(ids, ms, self.tok)[0]
 
-    async def prepare(self, items, ids):
-        if len(items) > int(self.cfg["max_items"]):
-            raise ValueError(f"{len(items)} images / videos in one request; this server allows "
-                             f"{int(self.cfg['max_items'])} (vision.max_items)")
-        async with self.sem:
-            ms, emb, dt = await asyncio.to_thread(self._work, items)
-        ids, pos3, delta, rows = vision.expand(ids, ms, self.tok)
-        if emb.shape[0] != len(rows):
-            raise ValueError(f"media rows {len(rows)} ≠ embeddings {emb.shape[0]}")
-        key, j = list(ids), 0
-        for m in ms:
-            h = int(m.sha256[:15], 16)
-            for i in range(m.tokens):
-                key[rows[j]] = -1 - ((h + i) % (1 << 62))
-                j += 1
-        st = self.stats
-        st["requests"] += 1
-        st["items"] += len(ms)
-        st["tokens"] += len(rows)
-        st["tower_s"] += dt
-        return ids, key, (pos3, delta, rows, emb), {"items": len(ms), "tokens": len(rows), "tower_ms": dt * 1e3}
+def prompt(ids, its, tok):
+    """The template's ids with each placeholder expanded (vision.expand) → Prompt with its Plan."""
+    out, pos3, delta, rows = vision.expand(ids, [it.m for it in its], tok)
+    if sum(it.m.tokens for it in its) != len(rows):
+        raise ValueError(f"media rows {len(rows)} ≠ the items' tokens {sum(it.m.tokens for it in its)}")
+    spans, j = [], 0
+    for i, it in enumerate(its):
+        g = it.m.group_tokens
+        for k in range(it.m.grid[0] if it.kind == "video" else 1):
+            spans.append(Span(i, k, rows[j], g))
+            j += g
+    p = Prompt(out)
+    p.media = Plan(its, spans, pos3, delta, rows)
+    return p
+
+
+def _keep(key, m, e):
+    global _cache_bytes
+    cap = int(float(CFG["cache_mb"]) * 2**20)
+    nb = e.numel() * e.element_size()
+    if nb > cap or key in _cache:
+        return
+    _cache[key] = (m, e)
+    _cache_bytes += nb
+    while _cache_bytes > cap:
+        _, (_, old) = _cache.popitem(last=False)
+        _cache_bytes -= old.numel() * old.element_size()
+
+
+def _done(jid, out):
+    """(Calls.tower_end, rank 0) the job's embeddings: to its items (job.out) and the cache; its pixels let go"""
+    with _lock:
+        j = _jobs.pop(jid)
+        _pending.pop(j.key, None)
+        j.out = out
+        light = dataclasses.replace(j.m, pixels=None)
+        j.m = light
+        _keep(j.key, light, out)
+    stats["tower_s"] += j.t
+
+
+# ---- scheduler side (rank 0's scheduler thread) ---------------------------------------------------------------------
+@dataclasses.dataclass
+class _Slot:
+    plan: Plan
+    fed: bool = False      # the embeddings given to the engine (media_src)
+    emb: torch.Tensor = None
+
+
+def place(eng, slot, plan):
+    """A request took the slot: its prompt's RoPE positions and media rows — or, without media, plain positions again
+    when the slot had some (both ranks)."""
+    _slots.pop(slot, None)
+    if plan is None:
+        if slot in _dirty:
+            eng.set_mrope(slot, [], 0)
+            eng.set_media(slot, [])
+            _dirty.discard(slot)
+        return
+    eng.set_mrope(slot, plan.pos3, plan.delta)
+    eng.set_media(slot, plan.rows)
+    _dirty.add(slot)
+    _slots[slot] = _Slot(plan)
+
+
+def _slice(eng, want):
+    """the head job: its input first, then blocks for about `want` seconds, the merger after the last block"""
+    with _lock:
+        j = next(iter(_jobs.values()))
+    depth = TOWER.depth
+    t0 = time.perf_counter()
+    if j.k < 0:
+        eng.tower_begin(j.id, [tuple(j.m.grid)], tuple(j.m.pixels.shape))
+        j.k, j.n = 0, max(1, min(depth, int(want / (j.m.pixels.shape[0] * TOWER_S_PER_ROW))))
+        j.t += time.perf_counter() - t0
+        t0 = time.perf_counter()
+    if j.k < depth:
+        k1 = min(depth, j.k + j.n)
+        eng.tower_blocks(j.k, k1)
+        dt = max(time.perf_counter() - t0, 1e-3)
+        j.t += dt
+        j.n = max(1, min(depth, round((k1 - j.k) * want / dt)))
+        j.k = k1
+    if j.k >= depth:
+        t0 = time.perf_counter()
+        eng.tower_end(j.id)
+        j.t += time.perf_counter() - t0
+
+
+def idle(eng, budget_s):
+    """The scheduler loop's gap: embeddings of prompts read past their last media row given back; the head job for
+    about budget_s → whether jobs remain."""
+    direct = getattr(eng, "eng", eng)  # (rank 0's own: a read)
+    for s, st in list(_slots.items()):
+        if st.fed and st.emb is not None and direct.history(s) > st.plan.rows[-1]:
+            eng.set_media(s, [])  # (both ranks: the rows' state; the binding drops the embeddings after the stream)
+            st.emb = None
+    if not _jobs:
+        return False
+    _slice(eng, budget_s)
+    return bool(_jobs)
+
+
+def feed(eng, plan, c0, c1, slot=None):
+    """Before the prompt chunk [c0, c1) of the slot: at the first chunk with media rows, the plan's embeddings (its
+    jobs finished first — and the ones queued before them) to the engine (rank 0: media_src)."""
+    st = _slots.get(slot)
+    if st is None or st.plan is not plan or st.fed:
+        return
+    i = bisect.bisect_left(plan.rows, c0)
+    if i >= len(plan.rows) or plan.rows[i] >= c1:
+        return
+    for it in plan.items:
+        if it.emb is None:
+            while it.job.out is None:
+                _slice(eng, 1e9)
+            it.emb = it.job.out
+    emb = torch.cat([it.emb for it in plan.items]) if len(plan.items) > 1 else plan.items[0].emb.contiguous()
+    torch.cuda.current_stream().synchronize()  # done before the engine's stream reads it
+    getattr(eng, "eng", eng).media_src(slot, emb)
+    st.fed, st.emb = True, emb

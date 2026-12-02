@@ -1,12 +1,13 @@
 // p013_pack12.cuh — P013 lin_pack12: a lossless 12-bit copy of a bf16 weight matrix, read by the decode kernel
 // (lin_kernel, M ≤ 64) when patch::on(lin_pack12). The bf16 copy stays: M > 64 (prefill kernels) and the patch off read
-// it. Included by linear.cu inside its anonymous namespace (parallel_for, Fmt).
+// it — unless the Lin was made 12-bit only (P097 / P098, kPack12Only: every M reads this copy, M > 64 through
+// p098_lin12_prefill.cuh). Included by linear.cu inside its anonymous namespace (parallel_for, Fmt).
 //
 // Format. bf16 = s · e[8] · m[7]. Its low byte (e & 1 · m) is kept verbatim; its high byte (s · e >> 1) as a nibble
 // [s · c], c = (e >> 1) − b ∈ 0…7, with one b per row: b = max(max over the row of (e >> 1) − 7, 0). The window is the 16
 // exponents 2b … 2b+15, the row's largest at its top or one below. A value with e >> 1 < b (a small value, or ±0 or a
 // subnormal when b > 0) is an exception: nibble [s · 0], and its exact high byte goes to a side list of its 16-row tile.
-// Measured on this checkpoint's lm_head halves: 0.0128 % exceptions, 5.2 per tile (max 18), no zeros/subnormals/inf/NaN.
+// Measured on an earlier checkpoint's lm_head halves: 0.0128 % exceptions, 5.2 per tile (max 18), no zeros/subnormals/inf/NaN.
 // Layout per (16-row tile T, k32 block kb): 768 B (bf16: 1024), same lanes as the bf16 copy — lane (g, t) holds row
 // 16T+g, k 32kb+8t … +7 (values 0–7) and row 16T+g+8, same k (values 8–15):
 //   [lane·16, +16)       low bytes of values 0 … 15

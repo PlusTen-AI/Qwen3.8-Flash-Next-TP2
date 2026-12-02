@@ -194,6 +194,12 @@ class Engine {
   size_t kv_need(int tokens) const;
   size_t kv_sole(int slot) const;    // chunks of the slot no other slot maps (what reset() gives back)
   size_t kv_full(int tokens) const;  // chunks wholly below a count (what ckpt_share at that count maps, not new memory)
+  // iface 1 (tests/bind/engine.cpp): buffer id's (slot, token count), (−1, −1) when it holds none; the chunks a
+  // ckpt_share at a count copies (each cache array's chunk the count falls in, when partial — ckpt_share's count);
+  // MemAvailable of both ranks in GiB (a 4-byte all-gather: both ranks call it; the memory watch's reading — model.cc)
+  std::pair<int, int> ckpt_at(int id) const { return {ck_[id].slot, ck_[id].len}; }
+  size_t kv_copies(int tokens) const;
+  std::vector<double> mem_free();
   int restore(int slot) { return ckpt_load(slot, slot); }
   int history(int slot) const { return int(hist_[slot].size()); }
   // Debug taps (tests, only for steps with M ≤ logit_rows): device pointer of a named buffer after the last step.

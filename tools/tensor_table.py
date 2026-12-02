@@ -108,6 +108,8 @@ def qmods_from(cfg):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("ckpt", help="checkpoint dir (model.safetensors.index.json, config.json)")
+    ap.add_argument("out_pos", nargs="?", metavar="out", help="TSV path (as --out; the launcher's form: "
+                    "server/control.py passes it here)")
     ap.add_argument("--out", default="results/tensor_table.tsv", help="TSV path; summary goes to <out>.summary.txt")
     ap.add_argument("--expect-count", type=int, default=375487)
     ap.add_argument("--expect-total", type=int, default=102138950916)
@@ -115,7 +117,7 @@ def main():
     ap.add_argument("--qsa-layer", type=int, default=3)
     ap.add_argument("--expert-layer", type=int, default=0)
     a = ap.parse_args()
-    a.out = os.path.abspath(a.out)
+    a.out = os.path.abspath(a.out_pos or a.out)
     summ_path = re.sub(r"\.tsv$", "", a.out) + ".summary.txt"
     summ = []  # lines for the summary file
 

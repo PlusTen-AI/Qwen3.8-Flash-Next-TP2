@@ -79,19 +79,26 @@ layers (55 MiB), the PLE window (9 × 10,240 bf16) and the GDN verify records (t
 
 ## The two ranks and the server
 
+The server, its checks and the development tools are a common layer shared with the other GB10 engines of this family;
+they call the engine through a fixed interface ([docs/iface.md](iface.md): `init(cfg)` returns the engine's facts, and
+every fill / step names its kind — Qwen's binding, `engine/tests/bind/engine.cpp`, makes 0.1.7's engine calls for each).
+The model's part is `server/model.py` (memory, drafts, YaRN, the vision tower on both ranks, 0.1.7's own `/metrics`
+names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and `serve.model.toml`.
+
 - **Ranks.** `./start.sh` runs `server/main.py` in the same image on both nodes: rank 0 (head) serves HTTP and runs
   the scheduler, rank 1 (worker) replays rank 0's engine calls. Both load the engine with the same settings, so the
   TP2 collectives pair up.
 - **Command link** (`server/link.py`): one TCP connection over the CX7 address. At start both ranks compare a digest
-  of settings, engine switches (`Q38_PATCHES`, `Q38_DRAFT_LM`, `Q38_RDMA_INIT`) and sources and refuse to run if they
-  differ. Rank 0 sends each engine call to rank 1 before making it; results are not sent back (both ranks compute the
-  same logits and draw the same tokens). The vision tower's slices go through the same call stream, so its collectives
-  never overlap the engine's. Rank 1 sends back only its memory readings. If either side goes away, the other fails its
-  running requests and leaves; both ranks go down.
+  of settings, engine switches (`Q38_PATCHES`, `Q38_RDMA_INIT`) and sources and refuse to run if they differ. Rank 0
+  sends each engine call to rank 1 before making it; nothing is sent back (both ranks compute the same logits and draw
+  the same tokens; both nodes' memory readings come from one tiny engine collective). The vision tower's slices go
+  through the same call stream, so its collectives never overlap the engine's. If either side goes away, the other
+  fails its running requests and leaves; both ranks go down.
 - **HTTP front** (`server/app.py`): vLLM-shaped API and errors. Body parsing, template rendering and tokenization run
   on one worker thread in arrival order; requests are queued to the scheduler thread, which is the only thread that
   calls the engine.
-- **Chat side** (`server/chat.py`): the checkpoint's `chat_template.jinja` rendered as transformers' apply_chat_template
+- **Chat side** (`server/chat.py`, the common front, with Qwen's own chat — 0.1.7's — in `server/qwen_chat.py` behind
+  `server/chat_model.py`): the checkpoint's `chat_template.jinja` rendered as transformers' apply_chat_template
   renders it, with the effort names mapped as the reference's served template did (`minimal` → low, `high` / `max` /
   unset → xhigh); special-token text a client writes encoded as plain text (`server.plain_specials`); incremental
   detokenizing; the parser after vLLM's `qwen3` reasoning and `qwen3_xml` tool parsers: `<think>` … `</think>`, then
@@ -99,14 +106,16 @@ layers (55 MiB), the PLE window (9 × 10,240 bf16) and the GDN verify records (t
   by the tool's schema, streamed as vLLM streams them.
 - **Media** (`server/media.py`, `server/vision.py`): images and videos decoded with the reference image's Pillow and
   OpenCV, resized as transformers' smart_resize + TorchvisionBackend (multiples of 32 pixels; video at 2 fps), the
-  placeholder runs and 3-row mRoPE positions as vLLM's Qwen3-VL; the tower (`server/vision_tower.py`) runs in slices
-  between engine calls; embeddings are cached by file hash (`vision.cache_mb`).
-- **Memory watch** (`server/memwatch.py`): both nodes' MemAvailable every 5 s; below `server.memory_floor_gib` new
-  requests wait, running ones go on.
+  placeholder runs and 3-row mRoPE positions as vLLM's Qwen3-VL. A request with media takes its slot at once (its
+  positions set there); the tower (`server/vision_tower.py`) runs in 0.25 s slices between the scheduler's rounds, and
+  the request's first prompt chunk with media rows finishes what is left; embeddings are cached by file hash
+  (`vision.cache_mb`).
+- **KV guard** (`server/kvguard.py`): admission by the KV pool (below) and the memory watch — both nodes' MemAvailable
+  (`server/model.py` MEM_FIELD) every 5 s; below `server.memory_floor_gib` new requests wait, running ones go on.
 
 ## Scheduler (`server/scheduler.py`)
 
-- Slots (`server.slots`, 8; `slots × (draft_depth + 1)` ≤ 64 verify rows, checked at start): each running request
+- Slots (`server.slots`, 8; `slots × (decode.drafts + 1)` ≤ 128 verify rows, checked at start): each running request
   holds one, and a slot keeps its sequence's state after the request for reuse. Each loop runs at most one prefill
   chunk (`server.chunk`, 16,384 rows), then one speculative round over every decoding sequence. A prompt whose rest fits
   in one chunk cuts in (fewest tokens left first); longer prompts take turns, a chunk each. With `server.decode_chunk`
@@ -114,16 +123,19 @@ layers (55 MiB), the PLE window (9 × 10,240 bf16) and the GDN verify records (t
 - Decode is a speculative round (`Engine::spec_round`): verify, exact accept, commit, the head over the kept rows, new
   drafts. Greedy requests get plain decoding's tokens, sampled ones the same distribution (acceptance with the
   request's own sampling, penalties and seed; random keys depend on seed and position only).
-- Thinking budget and loop guard (the last 256 thinking tokens repeating a pattern of ≤ 8): the round's last token,
-  not yet through the target, is replaced by `</think>` (`spec_last`); tool_choice forcing puts the call's first tokens
-  right after `</think>` (a last token replaced, the rest run as forced tokens). The pending drafts stay valid
-  proposals (the accept test is exact for any).
-- Prefix reuse: the slot's own history when the prompt continues it, else the longest checkpoint the prompt shares,
-  else a reset; a checkpoint a busy slot holds starts another request with the same text on a free slot. A checkpoint
-  is used only when the prompt also has the token after it (the MTP head's cache there was written with it), so a
-  reused prompt gives a cold read's bits.
+- Thinking budget and loop guard (the last 256 thinking tokens repeating a pattern of ≤ 8): a round's cap stops at the
+  first token the server could force, so that token is the round's last, not yet through the target; it is replaced
+  by `</think>` (`spec_last`: the drafts after it go, the next round verifies none). tool_choice forcing puts the
+  call's opening tokens right after `</think>`: the last token and those run as one step, whose last row gives the
+  next token and the first drafts (`spec_begin`).
+- Prefix reuse: the slot's own history when the prompt continues it, else the longest checkpoint below the common
+  prefix, else a reset; a checkpoint a busy slot holds starts another request with the same text on a free slot. A
+  checkpoint is used only when the prompt also has the token after it (the MTP head's cache there was written with
+  it), so a reused prompt gives a cold read's bits.
 - `/metrics`: vLLM's names for requests and speculative decoding (also per draft position), the KV pool's chunks,
-  MemAvailable per node, and the copy rounds' `q38_copy_*` counters.
+  MemAvailable per node, the copy rounds' `q38_copy_*` counters, the drafter rounds by verify rows and decode steps by
+  batch size, and 0.1.7's own `q38_round_*` (rounds by sequences and the most drafts verified) and `q38_checkpoint*`
+  (`server/model.py` metrics).
 
 ## Caches and the KV pool
 
@@ -132,12 +144,13 @@ layers (55 MiB), the PLE window (9 × 10,240 bf16) and the GDN verify records (t
   see ordinary contiguous arrays. The pool is taken at start: the smaller MemAvailable of the two nodes less
   `server.memory_free_gib` (15), at most `server.kv_pool_gib`. A request is placed when the pool holds its prompt plus
   `min(max_tokens, server.output_reserve)` (32,768) beside the running requests' reservations; a longer reply takes
-  more as it goes. `server.kv_pool = false`: `context` tokens a slot up front.
+  more as it goes. `patches.kv_pool = false` (0.1.7's `server.kv_pool`): `context` tokens a slot up front.
 - What only moves forward: each GDN layer's state S and conv history, and the PLE window. Prefix checkpoints copy
-  exactly those (≈ 55 MiB, one size for any history): the slot's own before a prompt's last two tokens; from a pool
-  shared by all slots (`server.checkpoints`, 128, in free pool memory, kept by recency) at the start of the last
-  message, 1,024 tokens before the end and at the last chunk boundary. A request that shares a busy slot's checkpoint
-  maps that slot's QSA chunks below it (shared, read-only) and copies only the chunk the position falls in.
+  exactly those (≈ 55 MiB, one size for any history) into a pool all slots share (`server.checkpoints`, 128, in free
+  pool memory, kept by recency, never a slot's newest): before a prompt's last row (which then runs as a step of its
+  own), at the start of its last message, 1,024 tokens before its end and after a prefill chunk every
+  `server.checkpoint_every` (8,192) tokens. A request that shares a busy slot's checkpoint maps that slot's QSA chunks
+  below it (shared, read-only) and copies only the chunk the position falls in.
 - Rollback after a verify: the QSA caches are positional — the next step rewrites every rejected position before
   reading it. The GDN state is not written by a verify: it records each row (e^g, δ, k and the conv input; up to 16
   rows a sequence), and the commit replays the kept rows with the kernel's two roundings in order and shifts the conv
@@ -153,7 +166,9 @@ layers (55 MiB), the PLE window (9 × 10,240 bf16) and the GDN verify records (t
   from the head's own multi-stream output. A sampling request's drafts are drawn with its temperature / top-k / top-p
   and seed, and those q rows go to the acceptance; greedy drafts are argmax. P023: a head pass over several rows of a
   sequence writes every row's cache but runs attention, MoE, mixer and lm_head on its last row only.
-- **Drafts a round**: `server.draft_depth` (4; 1 … 15) every round.
+- **Drafts a round**: `decode.drafts` (4; 1 … 15; 0.1.7's `server.draft_depth`); a round verifies min(drafts,
+  cap − 1) of them (its cap: `max_tokens`, the context, the first token the server could force) and leaves as many new
+  ones.
 - **Verify**: one target step over `[last, d_0 … d_k]` of every sequence (all logits); `spec_accept` (`kernels/sample`)
   in exact integers: accept with p(d) / q(d), else draw from the residual (p − q)⁺; P016 block verification
   (Sun et al. 2024) for T > 0, the same distribution; greedy requests: argmax matching. Penalties and min_p act on the
@@ -166,9 +181,9 @@ layers (55 MiB), the PLE window (9 × 10,240 bf16) and the GDN verify records (t
   whole, at most `decode.copy_rows` − 1 (15); a copy that keeps fewer than 4 doubles the match it needs next (up to
   8×). Every verify row is drawn as plain decoding draws that position and a copied token is kept while the draw equals
   it; then commit, the head over the kept rows and new drafts. Greedy replies keep their tokens, sampled ones their
-  distribution (a seed gives the same text again; alone and in a batch may differ). Not in rounds of several requests
-  nor while thinking runs under a budget or the loop guard; a copy is cut before `max_tokens`, the context, the
-  request's KV reservation, an end token and a media placeholder.
+  distribution (a seed gives the same text again; alone and in a batch may differ). Not in rounds of several
+  requests; a copy is cut to the round's cap (`max_tokens`, the context, the first token a thinking budget or the loop
+  guard could force, an end token).
 
 ## Kernels (`engine/src/kernels/<family>`)
 

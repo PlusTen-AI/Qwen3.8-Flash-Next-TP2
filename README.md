@@ -45,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 0.1.7** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
@@ -146,8 +146,10 @@ reused):
   reference against itself as the noise floor ([engine/tests/e2e.py](engine/tests/e2e.py)); images and videos the same
   way ([engine/tests/vision_e2e.py](engine/tests/vision_e2e.py)); the chat template's prompt tokens exactly the
   reference's ([server/check_chat.py](server/check_chat.py)).
-- **Every speed patch, on against off, bitwise** ([engine/tests/patch_check.py](engine/tests/patch_check.py)): the
-  logits of the prompt's last row and of greedy decode steps.
+- **Every speed patch, on against off, bitwise** ([engine/tests/patch_check.py](engine/tests/patch_check.py)): logits
+  of prefill and decode steps.
+- **1.0.0 against 0.1.7** (the engine's golden stages, recorded from 0.1.7): the same bits in all 15 — long prefill
+  chunks, decode, multi-row steps, MTP and copy rounds, sampled and batched tokens.
 - **Speculative decoding is plain decoding** ([engine/tests/spec_check.py](engine/tests/spec_check.py)): greedy MTP
   rounds give plain greedy's tokens with the fp32 logits rows bitwise; a seed gives the same tokens alone and in a
   batch, also when the draft depth changes every round.
@@ -198,7 +200,7 @@ curl http://localhost:8888/v1/chat/completions -H 'Content-Type: application/jso
 
 ```toml
 [cluster]
-worker = "user@192.168.1.12"     # how the head reaches the worker by ssh
+worker = "user@192.0.2.12"       # how the head reaches the worker by ssh
 worker_addr = ["10.0.0.2"]       # the worker's address on the CX7 cable
 [paths]
 weights = "/home/user/models/Qwen3.8-Flash-Next-FP4-Local"   # same path on both machines
@@ -206,8 +208,9 @@ weights = "/home/user/models/Qwen3.8-Flash-Next-FP4-Local"   # same path on both
 
 ## How it starts
 
-1. **Settings**: `serve.toml`, then `serve.local.toml`, then `Q38_<SECTION>_<KEY>` variables, then `--set`. Unknown
-   keys are errors; both ranks compare their settings and sources when they connect and refuse to run if they differ.
+1. **Settings**: `serve.toml`, then `serve.model.toml`, then `serve.local.toml`, then `Q38_<SECTION>_<KEY>` variables,
+   then `--set`. Unknown keys are errors; both ranks compare their settings and sources when they connect and refuse to
+   run if they differ.
 2. **The worker** gets the head's copy of the repo (at the same path unless `paths.worker_repo` says otherwise).
 3. **The link**: nothing about your network is stored. The route to `worker_addr` gives the interface, this node's
    address, the RDMA device and its RoCE v2 GID entry; the other half of the same CX7 port is used as a second rail.
@@ -243,11 +246,11 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
   `kv_pool_gib`. The pool is shared by the 8 slots.
 
 ```
-┌────────────────────────────────┬────────────────┬────────────────────┬───────────────────────┐
-│ settings                       │ KV pool a node │ tokens in the pool │ 640K requests at once │
-├────────────────────────────────┼────────────────┼────────────────────┼───────────────────────┤
-│ defaults (memory_free_gib 15)  │       34.6 GiB │             ~2.12M │                     3 │
-└────────────────────────────────┴────────────────┴────────────────────┴───────────────────────┘
+┌────────────────────────────┬────────────────┬────────────────────┬───────────────────────┐
+│ settings                   │ KV pool a node │ tokens in the pool │ 640K requests at once │
+├────────────────────────────┼────────────────┼────────────────────┼───────────────────────┤
+│ defaults, 15 GiB kept free │       34.6 GiB │             ~2.12M │                     3 │
+└────────────────────────────┴────────────────┴────────────────────┴───────────────────────┘
   measured at a start of one pair (2026-11-18)
 ```
 
@@ -255,22 +258,27 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
   `finish_reason: length` only when the pool is full.
 - **Prefix checkpoints** (`server.checkpoints`, 128, ≈ 55 MiB each, in free pool memory): while a prompt is read, its
-  state is kept at the start of its last message, 1,024 tokens before its end and at its last chunk boundary. They are
-  kept by recency like a prefix cache; a busy slot's checkpoint also starts another request with the same text, the
-  caches below it shared between the two. A checkpoint is reused only when the prompt also has the token after it, so
-  a reused prompt gives the same bits as a cold read. Each slot also keeps its own checkpoint before a prompt's last
-  two tokens, for the next turn.
+  state is kept before its last row, at the start of its last message, 1,024 tokens before its end and every 8,192
+  tokens (`server.checkpoint_every`). All slots share them, kept by recency like a prefix cache (never a slot's
+  newest); a busy slot's checkpoint also starts another request with the same text, the caches below it shared
+  between the two. A prompt that leaves the history part-way restores the longest one below the common prefix: one
+  the prompt also has the token after, so a reused prompt gives the same bits as a cold read. The same prompt sent
+  again reads only its last row.
 
 ## Settings
 
-All settings and their defaults are in [`serve.toml`](serve.toml) (with comments); put only what differs in
+[`serve.toml`](serve.toml) holds every common setting with its default and a comment,
+[`serve.model.toml`](serve.model.toml) this model's defaults and its own settings; put only what differs in
 `serve.local.toml` ([serve.local.toml.example](serve.local.toml.example)). Any setting can be given for one run:
-`./start.sh --set server.slots=2 --set server.context=65536`, or as `Q38_SERVER_SLOTS=2 ./start.sh`.
+`./start.sh --set server.slots=2 --set server.context=65536`, or as `Q38_SERVER_SLOTS=2 ./start.sh`. 0.1.7's
+`server.draft_depth` and `server.kv_pool` still work (in `serve.local.toml`, as `Q38_SERVER_DRAFT_DEPTH` /
+`Q38_SERVER_KV_POOL` and with `--set`).
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `cluster.worker` | **required** | The worker as ssh reaches it: `user@host` or a `~/.ssh/config` name |
 | `cluster.worker_addr` | the host of `worker` | The worker's CX7 address(es); one per rail to choose rails yourself |
+| `cluster.world` | `2` | Ranks; this model's engine runs on two (the common layer also runs a ring of more nodes) |
 | `cluster.rails` | `0` | 0 = all found, 1 = one rail |
 | `cluster.gid_index` | `-1` | RoCE v2 GID index; -1 = read from the device |
 | `cluster.nccl_port`, `link_port` | `29611` (+1, +2), `29650` | TCP ports on the CX7 addresses (+2: the vision tower's NCCL) |
@@ -279,16 +287,15 @@ All settings and their defaults are in [`serve.toml`](serve.toml) (with comments
 | `paths.worker_repo` | same as the head | Where the repo is copied on the worker |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port (`server.host` 0.0.0.0); with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.served_name` | `Qwen/Qwen3.8-Flash-Next` | The model name in the API |
-| `server.slots` | `8` | Requests served at the same time; `slots × (draft_depth + 1)` ≤ 128 (16 at depth 4) |
+| `server.slots` | `8` | Requests served at the same time; `slots × (drafts + 1)` ≤ 128 (16 at 4 drafts) |
 | `server.context` | `655360` | Tokens a request (prompt + output); up to 1,048,576 (needs `model.yarn_factor` 4) |
 | `server.max_tokens` | `131072` | Reply tokens of a request that sends no `max_tokens` (0 = all the room left); a request's own value wins |
 | `server.chunk` | `16384` | Prompt rows a prefill step |
 | `server.decode_chunk` | `0` | While replies are written, read a prompt's chunks in pieces of this many rows (≥ 512) with a reply round between two (0 = whole chunks, the most throughput); the same output |
-| `server.kv_pool` | `true` | All requests' caches in one pool taken at start; false = `context` tokens a slot up front |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `15`, `0` | Memory left free on each machine after the pool; a cap on the pool (0 = all the room) |
 | `server.output_reserve` | `32768` | Output tokens a request is admitted with when `max_tokens` is larger or absent |
-| `server.checkpoints` | `128` | Prefix checkpoints shared by all slots (see above) |
-| `server.draft_depth` | `4` | MTP drafts a round |
+| `server.checkpoints`, `checkpoint_every` | `128`, `8192` | Prefix checkpoints shared by all slots, and how often a prefill takes one (see above) |
+| `decode.drafts` (was `server.draft_depth`) | `4` | MTP drafts a round (1 … 15) |
 | `server.drain_seconds` | `30` | Time running requests get on stop |
 | `server.plain_specials` | `true` | Special-token text a client wrote stays text (see API) |
 | `decode.copy` | `true` | Copy rounds (P168): a request decoding alone whose reply repeats text of its history verifies that text's continuation instead of the MTP drafts — greedy: the same tokens; sampled: the same distribution |
@@ -302,6 +309,7 @@ All settings and their defaults are in [`serve.toml`](serve.toml) (with comments
 | `vision.max_concurrent` | `1` | Requests whose media are encoded at the same time; the others wait their turn |
 | `vision.max_items` / `max_media_tokens` / `max_item_mb` | `32` / `65536` / `64` | Per request: images + videos, their placeholder tokens, one file's size |
 | `vision.cache_mb` | `256` | Embeddings of recent files: a picture sent again (every turn resends it) skips the tower |
+| `patches.kv_pool` (was `server.kv_pool`) | `true` | All requests' caches in one pool taken at start; false = `context` tokens a slot up front |
 | `[patches]` | `patches.def` | Engine patches by name, `true` / `false` (also `Q38_PATCHES="+name,-name"`) |
 
 ## API
@@ -322,7 +330,7 @@ in vLLM), `chat_template_kwargs: {"enable_thinking", "reasoning_effort"}`, `reas
 ┌───────────────────────────────────────────────────────────────────────────┬──────────────┐
 │ reasoning_effort                                                          │       engine │
 ├───────────────────────────────────────────────────────────────────────────┼──────────────┤
-│ none                                                                      │ thinking off │
+│ none, no_think                                                            │ thinking off │
 │ minimal, low                                                              │          low │
 │ medium                                                                    │       medium │
 │ high, xhigh, max, or not sent                                             │        xhigh │
@@ -377,25 +385,28 @@ runs in slices between the other requests' rounds, so their replies slow down bu
 ### Checking a running server
 
 ```sh
-python3 checks/server_check.py http://<head>:8888/v1                 # smoke, exact, reuse, needle
+python3 checks/server_check.py http://<head>:8888/v1                 # smoke, api, tools, thinking, media, needle
+python3 checks/server_check.py http://<head>:8888/v1 --only exact,reuse
 python3 checks/server_check.py http://<head>:8888/v1 --only needle --needle 32768,131072
 python3 checks/needle.py http://<head>:8888/v1 --lens 128,512           # long-context recall, 30 records per length
 python3 checks/vision.py http://<head>:8888/v1                          # images: reading, reuse, errors
 ```
 
-`smoke` covers the API paths; `exact` runs four seeded prompts alone, together and again and expects identical text;
-`reuse` expects ≥ 90% of each later turn's prompt to come from the cache; `needle` hides a fact at 10/50/90% of long
-prompts and expects it back. `checks/needle.py` hides 30 records in two public-domain novels (downloaded once from
+`smoke` covers the API paths, `api` vLLM's errors and fields, `tools` tool calls (forced, typed, streamed), `thinking`
+the effort controls and budgets, `media` an image and a clip; `exact` runs four seeded prompts alone, together and
+again and expects identical text; `reuse` expects ≥ 90% of each later turn's prompt to come from the cache; `needle`
+hides three facts at 10/50/90% of a long prompt (1M by default, cut to the context) and expects them back; with an API
+key, add `--key`. `checks/needle.py` hides 30 records in two public-domain novels (downloaded once from
 Project Gutenberg, checked by sha256) and asks each once; the first question of a length reads the whole text, the
 others reuse it. `checks/vision.py` draws its own pictures (a number and a coloured square), expects the answer to
 name both, a picture sent again to be reused from the cache and another picture not, and broken input to get a 400.
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 26 numbered patches, one line each, all on by
-default. The base implementation always stays; a patch adds a variant and has an off switch. A patch that changes
-arithmetic must be bitwise equal to the base (patch_check); the MTP ones (6, 16) change only the drafts or how many are
-kept, never the output distribution.
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 27 numbered patches, one line each, all on by
+default (125 is the server's KV pool switch). The base implementation always stays; a patch adds a variant and has an
+off switch. A patch that changes arithmetic must be bitwise equal to the base (patch_check); the MTP ones (6, 16)
+change only the drafts or how many are kept, never the output distribution.
 
 | Patches | What they do |
 | --- | --- |
@@ -406,23 +417,31 @@ kept, never the output distribution.
 | 12–14, 17 | Decode: lossless 12-bit copies of bf16 weights (HC, linears, router) and a 4-bit copy of the experts' scales |
 | 15, 21, 22 | Decode: HC reads its weights while the all-reduce before it finishes, QSA attention and merge in one kernel at long context, a faster router |
 | 19 | Sampling from each vocabulary half's top-64 (kernels only; not wired into the engine) |
+| 125 | The KV pool: all requests' caches in one pool of 2 MiB chunks (`patches.kv_pool`, 0.1.7's `server.kv_pool`) |
 | 201, 380, 383 | Decode: the verify step and the MTP head passes from CUDA graphs (host inputs as one copy per array, a round syncs only for the accept and the drafts; the verify graph in two parts so its launch hides under the GPU); the step's remaining plain launches as programmatic dependents |
-| 168 | Copy rounds (engine `spec_copy`; the server uses them only with `decode.copy`, off by default) |
+| 168 | Copy rounds (engine `spec_copy`; the server uses them with `decode.copy`, on by default) |
 
 ## Layout
 
-- `engine/src` — the engine (C++/CUDA): `core` (weights, communication, the KV pool), `model` (the step, MTP,
-  `patches.def`), `kernels/<family>` (linear, MoE, HC, GDN, QSA attention, sampling, RDMA all-reduce). Built inside the
-  image at the first start of each machine (cache in `<work>/cache`).
+- `engine/src` — the engine (C++/CUDA): `core` (weights, communication, the KV pool, the engine interface), `model`
+  (the step, MTP, `consts.h`, `patches.def`), `kernels/<family>` (linear, MoE, HC, GDN, QSA attention, sampling, RDMA
+  all-reduce). Built inside the image at the first start of each machine (cache in `<work>/cache`).
 - `engine/tests` — patch_check, spec_check, snap_check, the comparisons with the reference and the kernel tests
   (development).
-- `server` — the HTTP front, chat template and parser, scheduler, the command link between the ranks, settings, and
-  `control.py` (what `start.sh` / `stop.sh` run on the head); `vision.py` (image / video decoding, the prompt's media
-  tokens and positions), `vision_tower.py` (the vision tower in PyTorch), `media.py` (the requests' media).
+- `server` — the HTTP front, the chat front (`chat.py`), the scheduler, the KV guard (`kvguard.py`: admission by the
+  pool, the memory watch), the command link between the ranks, settings, and `control.py` (what `start.sh` / `stop.sh`
+  run on the head); the model's part: `model.py` (memory, drafts, YaRN, the vision tower on both ranks, 0.1.7's own
+  `/metrics` names), `chat_model.py` + `qwen_chat.py` (the chat template, tokens, the reasoning and tool-call parser),
+  `media.py` (the requests' media, the tower's slices), `vision.py` (image / video decoding, the prompt's media tokens
+  and positions), `vision_tower.py` (the vision tower in PyTorch).
 - `checks` — checks against a running server (standard library only, any machine).
 - `docker/Dockerfile` — the image `qwen38-plus` (NGC PyTorch base + the HTTP packages + Pillow / OpenCV for media);
   `tools/tensor_table.py` — the checkpoint's tensor table (made at the first start).
-- [CHANGELOG.md](CHANGELOG.md) — one line per change; its newest heading is the engine's version.
+- `docs/design.md` — how the engine computes the model; `docs/iface.md` — the engine interface the server calls;
+  [CHANGELOG.md](CHANGELOG.md) — one line per change; its newest heading is the engine's version.
+- The engine's interface and KV pool, the `sample` kernels, most of `server/`, `checks/server_check.py` and the
+  development tools are a common layer shared, file for file, with the other GB10 engines of this family; `plus.toml`
+  holds this engine's names (environment prefix, image, container, served name), `serve.model.toml` its defaults.
 
 ## Troubleshooting
 

@@ -1,50 +1,34 @@
-"""Copy drafts (decode.copy, P168 copy_draft; engine spec_copy) — the matcher, on rank 0's scheduler only (rank 1
-replays the engine calls with the copied tokens as arguments). The design after Pico's docs/copy.md (MIT, the design
-only), as the base engine's server/copy_draft.py: when a reply repeats text its slot's history already holds (a file
-rewritten with an edit, code echoed back, a tool call quoting earlier text, the answer restating its reasoning), the
-tokens that followed that text there are verified in that round in place of the MTP drafts. The engine draws every
-verify row as plain decoding draws that position and keeps a copied token while the draw equals it — a wrong copy costs
-rows, never a token.
+"""Copy drafts (decode.copy; engine spec_copy, P168 copy_draft) — the matcher, on rank 0's scheduler only (rank 1
+replays the engine calls with the drafts as arguments). After Pico's docs/copy.md (MIT, the design only): when a reply
+repeats text its slot's history already holds (a file rewritten with an edit, code echoed back, a tool call quoting
+earlier text, the answer restating its reasoning), the tokens that followed that text there are offered as the round's
+drafts in place of the drafter's. The engine verifies them like any draft — each verify row drawn as plain decoding draws
+it, a copied token kept while the draw equals it — so a wrong copy costs rows, never a token.
 
 - Source: the longest backward match of the reply's tail (its last token included) among the earlier occurrences of
   its last 4 tokens, at least `need` tokens long (decode.copy_match; each copy that kept fewer than MIN_COPY tokens
   doubles it, up to 8×, until one keeps more); the copy's tokens are the source's continuation (overlapping like LZ77:
   a repeating pattern repeats).
-- Width (copied tokens a round): WIDTH0 first, 2w + 1 after a copy taken whole (8 → 16 rows), at most
-  decode.copy_rows − 1 (the GDN layers record 16 verify rows of a sequence: kGdnRecRows), back to WIDTH0 after a
-  rejection. A copy goes on (no new lookup) while the model's tokens equal the source's.
-- Only when one request decodes (the scheduler decides; rounds shared by several requests stay MTP rounds).
+- Width (copied tokens a round): WIDTH0 first, 2w + 1 after a copy accepted whole (16 → 32 → 64 rows), at most
+  decode.copy_rows − 1, back to WIDTH0 after a rejection. A copy goes on (no new lookup, no drafter drafts in between)
+  while the model's tokens equal the source's; when it stops, the next round is a draft round (or a new match).
+- Only when one request decodes: rounds shared by several requests stay exactly the rounds of before.
 
 Index (per slot, over its history = the tokens its caches hold): table[hash(the 4 tokens ending at p)] = the latest p,
 chain[p] = the previous p of that bucket — 4 B a position (array 'i') + a 4 MiB table per slot. Extended as the history
-grows (each prefill chunk, each copy lookup), at most `budget` positions a call. A replaced history (another list: a
-reset, a checkpoint loaded, another slot's prefix shared) keeps the entries of the prefix it shares with the one
-indexed: the later ones are taken back, newest first (each bucket's chain is then as it was), or — when the shared
-prefix is the smaller part — the index starts over. Candidates are always checked against the tokens themselves (a
-bucket mixes 4-grams, an index can lag); nothing here depends on time."""
+grows (each prefill chunk, each round); a replaced history (reset, a checkpoint restored or copied) is indexed again
+from 0, at most `budget` positions a call. Candidates are always checked against the tokens themselves (a bucket mixes
+4-grams, an index can lag), and nothing here depends on time: both ranks of a test reach the same decisions."""
 from array import array
 
 GRAM = 4
 TAB_BITS = 20
 TAB_MASK = (1 << TAB_BITS) - 1
 MAX_CAND = 32       # candidates a lookup checks at most (the latest first)
-WIDTH0 = 7          # copied tokens of a first copy round (8 rows: a wrong first copy costs about an MTP round)
-MIN_COPY = 4        # a copy round verifies at least this many tokens (fewer: an MTP round)
-MAX_ROWS = 16       # verify rows of one sequence at most (engine kGdnRecRows)
-SYNC_ROUND = 1 << 14   # positions indexed at most per lookup (a replaced long history catches up over rounds)
+WIDTH0 = 7          # copied tokens of a first copy round (8 rows: a wrong first copy costs about a draft round)
+MIN_COPY = 4        # a copy round verifies at least this many tokens (fewer: a draft round)
+SYNC_ROUND = 1 << 14   # positions indexed at most per round (a replaced long history catches up over rounds)
 SYNC_CHUNK = 1 << 16   # … per prefill chunk
-
-
-def lcp(a, b):
-    """length of the common prefix of two token lists (compared in blocks: list equality runs in C)"""
-    n, k, B = min(len(a), len(b)), 0, 4096
-    while k < n and a[k:k + B] == b[k:k + B]:
-        k += B
-    if k >= n:
-        return n
-    while k < n and a[k] == b[k]:
-        k += 1
-    return k
 
 
 class Index:
@@ -58,34 +42,13 @@ class Index:
     def nbytes(self):
         return self.tab.itemsize * len(self.tab) + self.prev.itemsize * len(self.prev)
 
-    def _clear(self):
-        if self.n:
-            self.tab = array("i", [-1]) * (1 << TAB_BITS)
-            self.prev = array("i")
-        self.n = 0
-
-    def _back(self, old, m):
-        """take back the entries of positions ≥ m (old: the list they were made from), newest first"""
-        tab, prev = self.tab, self.prev
-        for p in range(self.n - 1, max(m, GRAM - 1) - 1, -1):
-            b = hash((old[p - 3], old[p - 2], old[p - 1], old[p])) & TAB_MASK
-            if tab[b] == p:
-                tab[b] = prev[p]
-        del prev[m:]
-        self.n = m
-
     def sync(self, hist, budget):
-        """index hist[n:] (≤ budget positions); a replaced list keeps what it shares with the one indexed"""
-        if hist is not self.ref:
-            old, self.ref = self.ref, hist
-            m = min(lcp(old, hist), self.n) if old is not None else 0
-            if m < self.n:
-                if self.n - m <= m:
-                    self._back(old, m)
-                else:
-                    self._clear()
-        elif len(hist) < self.n:  # the same list made shorter: the removed tokens are gone — start over
-            self._clear()
+        """index hist[n:] (≤ budget positions); a replaced list starts over"""
+        if hist is not self.ref or len(hist) < self.n:
+            if self.n:
+                self.tab = array("i", [-1]) * (1 << TAB_BITS)
+                self.prev = array("i")
+            self.ref, self.n = hist, 0
         n, end = self.n, min(len(hist), self.n + budget)
         if end <= n:
             return
@@ -133,15 +96,15 @@ class State:
 
 
 class Copier:
-    def __init__(self, rows=MAX_ROWS, match=8):
-        if not 2 <= rows <= MAX_ROWS:
-            raise ValueError(f"decode.copy_rows must be 2 … {MAX_ROWS} (the GDN layers' verify records), got {rows}")
+    def __init__(self, rows=64, match=8):
+        if not 2 <= rows <= 64:
+            raise ValueError(f"decode.copy_rows must be 2 … 64, got {rows}")
         if match < GRAM:
             raise ValueError(f"decode.copy_match must be ≥ {GRAM}, got {match}")
         self.wmax, self.match = rows - 1, match
         self.ix = {}  # slot index → Index
-        # host time (s) and counts (/metrics): lookups that found nothing / something, prefill-chunk syncs; copy rounds,
-        # those taken whole, their verify rows and emitted tokens
+        # host time (s) and counts: lookups that found nothing / something, prefill-chunk syncs (tests, logs); copy
+        # rounds, those accepted whole, their verify rows and emitted tokens (/metrics)
         self.t = {"miss": 0.0, "hit": 0.0, "chunk": 0.0}
         self.c = {"miss": 0, "hit": 0, "chunk": 0, "rounds": 0, "whole": 0, "rows": 0, "tokens": 0}
 
@@ -184,13 +147,12 @@ class Copier:
         """a copy round of k tokens from source src emitted toks; go: the copy goes on (the next token was the source's).
         (The index takes the round's tokens now, so a later round without a copy only looks up.)"""
         st = r.cp
-        c = self.c
-        c["rounds"] += 1
-        c["rows"] += k + 1
-        c["tokens"] += len(toks)
+        self.c["rounds"] += 1
+        self.c["rows"] += k + 1
+        self.c["tokens"] += len(toks)
         self.index(r.slot).sync(r.slot.hist, SYNC_ROUND)
-        if len(toks) == k + 1:  # taken whole
-            c["whole"] += 1
+        if len(toks) == k + 1:  # accepted whole
+            self.c["whole"] += 1
             st.width, st.need = min(2 * st.width + 1, self.wmax), self.match
             st.src = src + k + 1 if go else None
         else:  # back to the first width; a copy that gave fewer than MIN_COPY tokens doubles the match the next needs
@@ -198,6 +160,6 @@ class Copier:
             st.need = self.match if len(toks) - 1 >= MIN_COPY else min(2 * st.need, 8 * self.match)
 
     def stop(self, r):
-        """the server changed r's last token, or an MTP round ran: no copy goes on"""
+        """the server changed r's last token (or started its drafts again): no copy goes on"""
         if r.cp is not None:
             r.cp.src = None

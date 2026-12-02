@@ -9,8 +9,9 @@ The checkpoint's terms (NVIDIA Open Model Agreement; its base model: Qwen Commun
   template the reference deployment served; server/check_chat.py's offline reference). Those terms apply to it.
 
 This product includes code ported from or written after:
-  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the design of copy drafts (server/copy_draft.py;
-    the design only, no code).
+  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the ring transport of more than two nodes
+    (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —
+    written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code).
   vLLM 0.32 (https://github.com/vllm-project/vllm, the build the reference deployment ran), Apache License 2.0,
     Copyright the vLLM authors — the engine's kernels follow the rounding points of its serving of this checkpoint
     (the GDN decode path, the QSA prepare / indexer / attention, its rotary tables, the Marlin W4A16 MoE), the MTP head

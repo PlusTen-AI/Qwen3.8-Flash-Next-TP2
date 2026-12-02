@@ -1,13 +1,45 @@
 # serve.local.toml — your pair of machines. Copy this file to serve.local.toml (git ignores it) and fill it in.
-# Only what differs from serve.toml goes here; ./start.sh check tells you what is missing.
+# Only what differs from serve.toml / serve.model.toml goes here; ./start.sh check tells you what is missing. They
+# hold every setting with its default and explanation; a value here wins over them (and Q38_<SECTION>_<KEY> or
+# --set wins over all). 0.1.7's server.draft_depth and server.kv_pool still work here (read as decode.drafts and
+# patches.kv_pool).
 
 [cluster]
-# How the head node reaches the worker by ssh (key login, no password): "user@host" or a ~/.ssh/config name.
-worker = "user@192.168.1.12"
+# Required. How the head node reaches the worker by ssh (key login, no password): "user@host" or a ~/.ssh/config name.
+worker = "user@192.0.2.12"
 # The worker's address on the direct CX7 cable. The interface, this node's address, the RDMA device, the GID index
 # and the second rail are read from the route to this address at every start.
 worker_addr = ["10.0.0.2"]
+# TCP ports on the CX7 addresses, if these are taken (the RDMA all-reduce also uses nccl_port + 1, the vision tower
+# nccl_port + 2).
+# nccl_port = 29611
+# link_port = 29650
 
 [paths]
-# The downloaded checkpoint folder, the same path on both nodes.
+# Required. The downloaded checkpoint folder, the same path on both nodes.
 weights = "/home/user/models/Qwen3.8-Flash-Next-FP4-Local"
+
+# ---- Often changed: uncomment what you need (the values shown are the defaults) ----
+
+# [server]
+# port = 8888                       # HTTP port
+# api_key = ""                      # clients send "Authorization: Bearer <key>" for /v1/* (/health, /metrics stay open)
+# slots = 8                         # requests served at the same time (slots × (drafts + 1) ≤ 128)
+# context = 655360                  # tokens a request at most (prompt + output); up to 1048576 with model.yarn_factor 4
+# max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
+# memory_free_gib = 15              # memory left free on each machine after the KV pool
+# kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
+
+# [decode]
+# drafts = 4                        # MTP drafts a round, 1 … 15 (0.1.7's server.draft_depth)
+# copy = true                       # copy rounds when a reply repeats text of its history (file rewrites, echoed code)
+
+# [thinking]
+# budget_low = 0                    # thinking-token budget per effort level (0 = none); a request's thinking_token_budget wins
+# budget_medium = 0
+# budget_xhigh = 0
+# loop_guard = true                 # close a looping thinking once per reply
+
+# [vision]
+# enabled = true                    # image / video input (the vision tower on both machines)
+# fetch_urls = false                # also fetch http(s):// media URLs (else data: URLs only)
