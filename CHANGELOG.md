@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.2 — 2026-12-02
+- fix (start / stop): a rank stopped in the middle of its engine build left the build's lock file (`.work/cache/ext/<module>/lock`), and the next start's build on that node waited for it forever (the ranks then waited for each other at the bootstrap); `./start.sh start` and `./stop.sh` now remove such a lock once the server's container is gone, with one `[build]` line
+
 ## 1.2.1 — 2026-12-02
 - the 1.2.0 commit carried only the files it added, not the ones it changed (a packaging error in the release, not in the code), so 1.2.0 did not build: 1.2.1 is the release written under 1.2.0 below, nothing else changed
 
