@@ -1,11 +1,11 @@
 """TP=2 placement per tensor — plan P0 = the reference's vLLM split (so per-rank kernel inputs match the golden dump).
 
-Rules (value of the table's `tp` column):
+Rules (value of the table's `tp` column; the common loader's, engine/src/core/weights.h):
   rep            both ranks hold the whole tensor
-  col            dim 0 halved, rank r takes rows [r·N/2, (r+1)·N/2)
-  row            dim 1 halved (input/K side; packed FP4 bytes and scale columns halve with it)
+  col            dim 0 halved (d0), rank r takes rows [r·N/2, (r+1)·N/2)
+  row            dim 1 halved (d1; input/K side: packed FP4 bytes and scale columns halve with it)
   seg:a,b,c      dim 0 is [a|b|c] segments, each halved (GDN qkv by heads: q 2048 | k 2048 | v 6144)
-  csf:col/row    CSF scale tensors: decode to [N,K/16] E4M3 first, then split like the weight
+  csf:col/row    csf-encoded scale tensors: decoded to [N, K/16] E4M3 at load, then split like the weight
   own:r          only rank r holds it (PLE n-gram table shards: 0–63 → rank 0, 64–127 → rank 1)
   skip           not loaded by the text engine (vision tower)
 """

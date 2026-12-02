@@ -46,7 +46,8 @@ copy rounds, prefill chunks and pieces, and cache reuse give the same bits for t
 [tools/tensor_table.py](../tools/tensor_table.py) is the placement (a TSV the loader reads: file, offset, dtype,
 shape, format and the `tp` rule of [tools/tp_plan.py](../tools/tp_plan.py) — `rep`, `col`, `row`, `seg:…`, `own:r`,
 `csf:col/row`, `skip`; see `engine/src/core/weights.h`). The split is the reference's vLLM split, so each rank's kernel
-inputs match the reference's. `engine/src/model/model.cc` is the step, `engine/src/model/mtp.cc` the MTP head.
+inputs match the reference's. `engine/src/model/model.cc` is the op table and the step on the common frame (core/program,
+core/cache, core/spec: docs/frame.md), `engine/src/model/mtp.cc` the MTP drafter.
 
 - **GDN** (36 layers): in_proj_qkv and the conv split by heads in each segment (8 of 16 k-heads, 24 of 48 v-heads);
   z / b / a, A_log and dt_bias likewise; out_proj in-split → bf16 all-reduce. Each rank keeps its heads' state.
@@ -120,7 +121,7 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
   chunk (`server.chunk`, 16,384 rows), then one speculative round over every decoding sequence. A prompt whose rest fits
   in one chunk cuts in (fewest tokens left first); longer prompts take turns, a chunk each. With `server.decode_chunk`
   a chunk is read in pieces (≥ 512 rows) with a round between two while others decode — the same bits.
-- Decode is a speculative round (`Engine::spec_round`): verify, exact accept, commit, the head over the kept rows, new
+- Decode is a speculative round (core/spec `Spec::round` on the engine's target): verify, exact accept, commit, the head over the kept rows, new
   drafts. Greedy requests get plain decoding's tokens, sampled ones the same distribution (acceptance with the
   request's own sampling, penalties and seed; random keys depend on seed and position only).
 - Thinking budget and loop guard (the last 256 thinking tokens repeating a pattern of ≤ 8): a round's cap stops at the
@@ -163,19 +164,19 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
   over the GemmaRMSNorm of the target's multi-stream hidden after its last layer feed one QSA layer (its own cache),
   an MoE with W4A16 experts and a bf16 shared expert, its own HC modules and final mixer; the draft logits come from an
   NVFP4 copy of this rank's lm_head half (P801; verification keeps the checkpoint's head). Each further draft continues
-  from the head's own multi-stream output. A sampling request's drafts are drawn with its temperature / top-k / top-p
-  and seed, and those q rows go to the acceptance; greedy drafts are argmax. P3002: a head pass over several rows of a
+  from the head's own multi-stream output. A sampling request's drafts are drawn with its temperature / top-k / top-p /
+  min-p and seed, and those q rows go to the acceptance; greedy drafts are argmax. P3002: a head pass over several rows of a
   sequence writes every row's cache but runs attention, MoE, mixer and lm_head on its last row only.
 - **Drafts a round**: `decode.drafts` (4; 1 … 15; 0.1.7's `server.draft_depth`); a round verifies min(drafts,
   cap − 1) of them (its cap: `max_tokens`, the context, the first token the server could force) and leaves as many new
   ones.
 - **Verify**: one target step over `[last, d_0 … d_k]` of every sequence (all logits); `spec_accept` (`kernels/sample`)
   in exact integers: accept with p(d) / q(d), else draw from the residual (p − q)⁺; P016 block verification
-  (Sun et al. 2024) for T > 0, the same distribution; greedy requests: argmax matching. Penalties and min_p act on the
-  target rows only. P019 samples and accepts from each vocabulary half's top-64 candidates where the request's sampling
+  (Sun et al. 2024) for T > 0, the same distribution; greedy requests: argmax matching. Penalties act on the target rows
+  only. P019 samples and accepts from each vocabulary half's top-64 candidates where the request's sampling
   allows it — the same tokens.
 - **Copy rounds** (P168, `decode.copy`, on by default since 0.1.5): a round of one decoding request whose reply repeats
-  text of its history verifies that text's continuation instead of the MTP drafts (`Engine::spec_copy`). The source
+  text of its history verifies that text's continuation instead of the MTP drafts (core/spec `Spec::copy`). The source
   (`server/copy_draft.py`) is the longest backward match of the reply's tail among the earlier occurrences of its last
   4 tokens, at least `decode.copy_match` (8) tokens long; a round copies 7 tokens first, 2w + 1 after a copy taken
   whole, at most `decode.copy_rows` − 1 (15); a copy that keeps fewer than 4 doubles the match it needs next (up to
@@ -205,30 +206,30 @@ variant (`kernels/<family>/pNNN_<name>.cuh` or a branch in `model.cc`) and has a
 in `serve.local.toml`, or `Q38_PATCHES="+name,-name"`. A patch that changes arithmetic must give the base's bits
 ([engine/tests/patch_check.py](../engine/tests/patch_check.py): the logits of the prompt's last row and of greedy
 decode steps, the patch off against on). Patches that change only the drafts or how a round is verified (P801, P016,
-P168) keep the output distribution ([engine/tests/spec_check.py](../engine/tests/spec_check.py): greedy rounds give
-plain greedy's tokens with the fp32 logits rows bitwise; a seed gives the same tokens alone and in a batch, also when
-the draft depth changes every round).
+P168) keep the output distribution (the common core/spec round; through 1.1.0 the engine's own spec_check: greedy
+rounds give plain greedy's tokens with the fp32 logits rows bitwise, a seed the same tokens alone and in a batch).
 
-## Communication (`engine/src/core/comm.*`, `engine/src/kernels/comm`)
+## Communication (`engine/src/core/comm.*`, `engine/src/kernels/comm` — the common layer's Comm and transport)
 
 - The link is found at every start (`server/settings.py probe`): the route to `cluster.worker_addr` gives the
   interface, the address, the RDMA device and its RoCE v2 GID; the other half of the same CX7 port is the second rail.
-- P001 `rdma_ar`: every bf16 all-reduce through pinned host staging as one-sided RDMA WRITEs over both rails with a
-  CPU proxy, no SMs used: 16-byte LL lines up to 16 KiB, one fused kernel up to 1 MiB, 1 MiB chunks above; the sum is
-  `bf16(float(a) + float(b))`, NCCL's two-rank bits. NCCL keeps the fp32 logits all-gather (and every all-reduce with
-  the patch off).
-- Prefill: P260 splits chunks above 8,192 rows into two lanes, one lane's all-reduces on a high-priority stream under
-  the other's compute; P075 runs the attention of 2,048–8,192-row chunks in two lanes and the MoE once, its all-reduce
-  in halves.
+- P001 `rdma_ar`: every all-reduce through pinned host staging (one call takes 8,192 rows: P079) as one-sided RDMA
+  WRITEs over both rails with a CPU proxy, no SMs used: 16-byte LL lines up to 16 KiB, one fused kernel up to 1 MiB,
+  1 MiB chunks above; the sum is `bf16(float(a) + float(b))`, NCCL's two-rank bits. The small calls start as
+  programmatic dependents of the kernel before them (P077). NCCL keeps the all-gathers (P076 off: P2120's selection
+  gather runs beside the lanes' all-reduces, and the transport takes one call at a time) and every all-reduce with
+  the patch off.
+- Prefill: P260 runs chunks of 2,048 rows and more in two lanes of the common frame (core/program), each lane's
+  all-reduces as P075 tickets on the comm stream under the other lane's compute; the MoE once over the chunk up to
+  8,192 rows (its all-reduce lane by lane, P673), lane by lane above.
 
 ## Numerics against the reference
 
 The reference is the reference deployment — vLLM 0.32 serving the checkpoint at TP 2 (eager, no MTP, no prefix
 cache) — with its forward passes dumped layer by layer (`tools/dump`; the dumps are not in this repository). The
 engine is teacher-forced through the same requests and compared by logits (top-1, max |Δ|, total variation) and by
-every layer's materialised state, with the reference against itself as the noise floor
-([engine/tests/e2e.py](../engine/tests/e2e.py); images and videos
-[engine/tests/vision_e2e.py](../engine/tests/vision_e2e.py) and `server/check_vision.py`). The rounding points follow
+every layer's materialised state, with the reference against itself as the noise floor (0.1.x's comparison tools,
+not kept; images and videos also `server/check_vision.py`). The rounding points follow
 it: bf16 activations between ops and bf16 all-reduces, the fp32 GDN state, Marlin W4A16's points in the MoE, vLLM's
 rotary tables, fp32 logits. Where the engine differs, on purpose:
 
@@ -247,8 +248,7 @@ against the dumps (`server/check_vision.py`).
 ## Phases
 
 1. **Runs and answers correctly** — every kernel on the checkpoint's weights as stored, held to the reference's
-   dumps layer by layer ([engine/tests/e2e.py](../engine/tests/e2e.py)); speculative decoding held to
-   plain decoding ([engine/tests/spec_check.py](../engine/tests/spec_check.py)), cache reuse to a cold read
-   ([engine/tests/snap_check.py](../engine/tests/snap_check.py)).
-2. **Speed** — measured first (`engine/tests/speed.py`, `spec_prof.py`, `step_trace.py`), then patches that keep the
+   dumps layer by layer; speculative decoding held to plain decoding, cache reuse to a cold read (0.1.x's tools; the
+   golden stages and patch_check since).
+2. **Speed** — measured first (`engine/tests/step_prof.py`, `conc_prof.py`, `step_trace.py`), then patches that keep the
    bits ([engine/tests/patch_check.py](../engine/tests/patch_check.py)).

@@ -1,6 +1,7 @@
-// Test binding for P001 rdma_ar (engine/src/kernels/comm/rdma_ar.cu) next to the NCCL communicator (core/comm.cc):
-// init both, in-place all-reduce on torch's current stream, timed back-to-back loops (eager / CUDA graph), and an
-// all-reduce loop that runs in the background (a graph on its own stream) for the overlap test.
+// Test binding for P001 rdma_ar (the common kernels/comm/rdma_ar.cu) next to NCCL, both through the common Comm
+// (core/comm.cc, the engine's path): init, in-place all-reduce on torch's current stream, timed back-to-back loops
+// (eager / CUDA graph), and an all-reduce loop that runs in the background (a graph on its own stream) for the overlap
+// test. The transport is made by Comm (P001 on, or Q38_RDMA_INIT=1); `which` switches P001 per call.
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/extension.h>
 
@@ -11,18 +12,17 @@
 
 #include "core/comm.h"
 #include "core/log.h"
-#include "kernels/comm/rdma_ar.h"
+#include "model/patches.h"
 
 namespace {
 std::unique_ptr<q38::Comm> C;
-std::unique_ptr<q38::RdmaAR> R;
 cudaStream_t S;
 cudaEvent_t E0, E1;
 
-// which: 0 = NCCL, 1 = RdmaAR
+// which: 0 = NCCL, 1 = RdmaAR (P001 for this call)
 void ar_raw(q38::bf16* p, int64_t n, int which, cudaStream_t s) {
-  if (which) R->all_reduce_bf16(p, size_t(n), s);
-  else C->all_reduce_bf16(p, size_t(n), s);
+  q38::patch::set(q38::patch::rdma_ar, which != 0);
+  C->all_reduce_bf16(p, size_t(n), s);
 }
 
 // prio: the all-reduce stream S gets the highest priority (its short copy/add kernels go ahead of queued compute CTAs)
@@ -32,12 +32,12 @@ void init(int rank, const std::string& ip, int port, int64_t max_elems, bool pri
   CUDA_CHECK(cudaStreamCreateWithPriority(&S, cudaStreamNonBlocking, prio ? hi : lo));
   CUDA_CHECK(cudaEventCreate(&E0));
   CUDA_CHECK(cudaEventCreate(&E1));
-  C = std::make_unique<q38::Comm>(rank, ip, port);
-  R = std::make_unique<q38::RdmaAR>(rank, ip, port + 1, size_t(max_elems));
+  C = std::make_unique<q38::Comm>(rank, ip, port, size_t(max_elems));  // (P079: max_elems a call)
+  if (!C->rdma()) qlog::fail("rdma", "no RDMA transport (P001 off and no Q38_RDMA_INIT)");
 }
 
 void barrier() { C->barrier(S); }
-int rails() { return R->rails(); }
+int rails() { return C->transport()->rails(); }
 
 // in place on torch's current stream (capturable from torch.cuda.graph), no sync
 void ar(torch::Tensor t, int which) {

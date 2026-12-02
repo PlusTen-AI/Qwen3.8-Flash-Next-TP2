@@ -386,7 +386,7 @@ def test_perf(ctx):
     return {"ok": nb / us1 / 1e3 > 0.85 * 241, "msg": " · ".join(parts)}
 
 
-# ---- prefill (M > 64: hc_prefill.cuh) ------------------------------------------------------------------------------
+# ---- prefill (M > 64: kernels/mhc/hc_lib.cuh pre, ple_prefill.cuh) ---------------------------------------------------
 def _tile(t, M, noise, gen):
     """M rows cycling through t, each scaled elementwise by (1 + noise·N(0,1)) → distinct but realistic rows."""
     r = t[torch.arange(M, device="cuda") % t.shape[0]].float()
@@ -543,7 +543,7 @@ def test_prefill_perf(ctx):
     return {"ok": True, "msg": " | ".join(parts)}
 
 
-# ---- P2414 hc_fused_prefill (p003_hc_fused_prefill.cuh) ------------------------------------------------------------
+# ---- P2414 hc_fused_prefill (kernels/mhc/hc_lib.cuh p3) --------------------------------------------------------------
 def test_p003(ctx):
     """P2414 on vs off in one process: X (in place), u, inj, lora bitwise for M = 384…8192 (odd sizes, offset rows) ×
     attn / mlp inject modules, the final mixer, bo=None and inj=None (realistic rows: golden tiles + noise); then µs per
@@ -597,7 +597,7 @@ def test_p003(ctx):
                                    if not bad else "differs: " + " · ".join(bad[:4])) + " · " + " · ".join(parts)}
 
 
-# ---- P2415 hc_pack12 (p012_hc_pack12.cuh) ----------------------------------------------------------------------------
+# ---- P2415 hc_pack12 (kernels/mhc/hc_lib.cuh p12) --------------------------------------------------------------------
 # packed block offsets (p12::kDnB, kUpB, kOScD, kOScU, kOEoD, kOEoU, kOEnt)
 _P12 = dict(dnB=4915200, upB=4915200, scD=9830400, scU=9831040, eoD=9851520, eoU=9852656, ent=9855232)
 _COLOFS = [0, 1, 0, 1, 8, 9, 8, 9]  # A fragment element → column offset (pack_tiles); rows g, g+8 (elements 2,3,6,7)

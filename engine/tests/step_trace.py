@@ -20,6 +20,8 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "tools"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "server"))
+import iface  # noqa: E402
 import qlog  # noqa: E402
 
 import ext  # noqa: E402
@@ -56,14 +58,16 @@ if a.prompt == "bench":  # as server/bench_lite.py: nonce + document cut to ≈ 
         n = int(a.ctx * 4.4)  # ≈ 4.4 characters per token on this document (bench_lite)
         while True:
             body = (doc * (n // len(doc) + 1))[:n]
-            t = chat.encode(chat.render([{"role": "user", "content": f"[{nonce}]\n" + body + q}]))
+            t = chat.encode_chat(chat.render([{"role": "user", "content": f"[{nonce}]\n" + body + q}]))
             if len(t) <= a.ctx:
                 return t
             n -= 6 * (len(t) - a.ctx)
 bs = [int(x) for x in a.batch.split(",")]
 per_seq = (a.warm + a.rounds) * 2 * (a.depth + 1) + 64
-eng.init("/models/Qwen3.8-Flash-Next-FP4-Local", "/work/results/tensor_table.tsv", a.rank,
-         os.environ["Q38_HEAD_IP"], max(bs), (a.ctx + per_seq + 127) // 64 * 64, a.chunk, mtp=True)
+eng.init(iface.cfg("/models/Qwen3.8-Flash-Next-FP4-Local", "/work/results/tensor_table.tsv", a.rank, 2,
+                   os.environ["Q38_HEAD_IP"], 29611, max(bs), (a.ctx + per_seq + 127) // 64 * 64, a.chunk,
+                   min(a.chunk, 128), draft={"kind": "mtp", "n": a.depth}))
+eng.draft_init("mtp", {})
 say = (lambda f, t, m: f(t, m)) if a.rank == 0 else (lambda f, t, m: None)
 
 FAMILY = [  # (substring of the demangled name, family) — first match wins
@@ -95,12 +99,13 @@ def start(slot, seed):
     toks = bench_toks(f"{slot:04d}{seed:08x}") if a.prompt == "bench" else globals()["toks"]
     L = len(toks)
     eng.reset(slot)
-    for c0 in range(0, L, a.chunk):
+    for c0 in range(0, L, a.chunk):  # the head over each chunk's rows; the last chunk's with spec_begin
         n = min(a.chunk, L - c0)
-        eng.step(toks[c0:c0 + n], list(range(c0, c0 + n)), [slot], [0, n], False)
         if c0 + n < L:
-            eng.mtp_step(toks[c0 + 1:c0 + 1 + n], list(range(c0, c0 + n)), [slot], [0, n], list(range(n)), True, False)
-    eng.spec_begin(slot, L, a.depth, 1.0, seed, 0, 0, toks[c0 + 1:L], 20, 0.95)
+            eng.fill(iface.PROMPT, toks[c0:c0 + n], list(range(c0, c0 + n)), [slot], [0, n], [toks[c0 + n]])
+        else:
+            eng.step(iface.LAST, toks[c0:c0 + n], list(range(c0, c0 + n)), [slot], [0, n], False, [])
+    eng.spec_begin(slot, 1.0, seed, 0, 20, 0.95)
 
 
 for B in bs:
@@ -108,12 +113,12 @@ for B in bs:
     for s in slots:
         start(s, 1000 + s)
     for _ in range(a.warm):
-        eng.spec_round(slots)
+        eng.spec_round(slots, True, [])
     torch.cuda.synchronize()
     kt.start()
     t0 = time.perf_counter()
     for _ in range(a.rounds):
-        eng.spec_round(slots)
+        eng.spec_round(slots, True, [])
     torch.cuda.synchronize()
     wall = 1e3 * (time.perf_counter() - t0) / a.rounds
     recs = sorted(kt.stop(), key=lambda r: r[1])

@@ -18,7 +18,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--rank", type=int, required=True)
 a = ap.parse_args()
 os.makedirs("/work/results/tests/comm", exist_ok=True)
-c = ext.load("tp2comm", ["src/core/comm.cc"], log=f"/work/results/tests/comm/build{a.rank}.log", ldflags=["-lnccl"])
+c = ext.load("tp2comm", ["src/core/comm.cc", "src/kernels/comm/rdma_ar.cu", "src/model/patches.cc"],
+             log=f"/work/results/tests/comm/build{a.rank}.log", ldflags=["-lnccl", "-libverbs"])
 c.init(a.rank, os.environ["Q38_HEAD_IP"], 29611)
 
 x = torch.full((5120,), float(a.rank + 1), dtype=torch.bfloat16, device="cuda")
