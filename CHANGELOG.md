@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.2.3 — 2026-12-02
+- fix: `/health` answered 500 right after the start (the memory guard's per-node free memory was NaN until its first reading, which JSON cannot carry); those values are now `null` until measured
+
 ## 1.2.2 — 2026-12-02
 - fix (start / stop): a rank stopped in the middle of its engine build left the build's lock file (`.work/cache/ext/<module>/lock`), and the next start's build on that node waited for it forever (the ranks then waited for each other at the bootstrap); `./start.sh start` and `./stop.sh` now remove such a lock once the server's container is gone, with one `[build]` line
 
