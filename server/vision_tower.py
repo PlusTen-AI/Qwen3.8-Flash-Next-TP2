@@ -253,7 +253,7 @@ class Tower:
 
     # ---- weights ---------------------------------------------------------------------------------------------------
     def _load(self, model_dir, qcfg):
-        from safetensors import safe_open
+        import wspan  # this node's files, or the other node's (cluster.weights_on)
         idx = json.load(open(os.path.join(model_dir, "model.safetensors.index.json")))["weight_map"]
         pre = "model.visual."
         names = {}
@@ -262,9 +262,8 @@ class Tower:
                 names.setdefault(f, []).append(k)
         raw = {}
         for f, ks in names.items():
-            with safe_open(os.path.join(model_dir, f), framework="pt", device="cpu") as h:
-                for k in ks:
-                    raw[k[len(pre):]] = h.get_tensor(k)
+            for k, v in wspan.tensors(os.path.join(model_dir, f), ks).items():
+                raw[k[len(pre):]] = v
         dev = self.device
 
         def t(name):

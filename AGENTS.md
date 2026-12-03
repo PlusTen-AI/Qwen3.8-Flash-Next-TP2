@@ -25,7 +25,7 @@ returns text. Then tell the person the URL, the model name (`Qwen/Qwen3.8-Flash-
 1. Which machine is the head (rank 0, serves the API) and how it reaches the other one by ssh (`user@host` or a
    `~/.ssh/config` name).
 2. Whether the checkpoint (`nvidia/Qwen3.8-Flash-Next-FP4-Local`) is already on both machines, and at which path (the
-   same path on both). If not: an empty or new folder with ~96 GiB free on both, and whether to download now.
+   same path on both) — or only on one of them (then `cluster.weights_on`: the other reads its half from it while loading). If not: an empty or new folder with ~96 GiB free on both, and whether to download now.
 3. Optional: a port other than 8888, an API key.
 
 ## 1. Prerequisites (on the head; the worker's are checked by step 4)
@@ -68,6 +68,7 @@ Set the three required values in `serve.local.toml`:
 [cluster]
 worker = "user@worker-host"        # as ssh reaches it from the head
 worker_addr = ["10.0.0.2"]         # the worker's CX7 address from step 2
+# weights_on = "worker"           # only when the weight files are on one machine: "head" / "worker"
 
 [paths]
 weights = "/path/to/Qwen3.8-Flash-Next-FP4-Local"   # the same path on both machines
@@ -80,7 +81,7 @@ Checkpoint missing: download it (`HF_TOKEN` is used if set). It fetches `nvidia/
 pinned commit (`b9ce18a6`); `paths.weights` must be an empty or new folder for it.
 
 ```sh
-nohup ./start.sh download > download.log 2>&1 &   # into paths.weights on the head, then copied to the worker
+nohup ./start.sh download > download.log 2>&1 &   # into paths.weights on the head (weights_on: on that machine), then copied to the other (weights_on: its small files)
 tail -f download.log
 ```
 
@@ -109,7 +110,7 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | `docker <node>` | Docker for this user or the NVIDIA Container Toolkit missing on that machine: report |
 | `GPU <node>` | another GPU process, or under ~100 GiB available: report what holds it; ask before anything is stopped |
 | `ports <node>` | 8888 or the cluster ports (29611–29612 on the head, 29650 on the worker) are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port`) in `serve.local.toml`. The vision tower also takes `nccl_port` + 2 (29613) on the head; this line does not check it |
-| `weights` | missing, or not the same files on both machines: `./start.sh download` copies the head's to the worker |
+| `weights` | missing, or not the same files on both machines (with `weights_on`: the weight files on that one, the small files on the other): `./start.sh download` copies the head's to the worker |
 | `server` / `idle CPU` | the server is already running (a note); an idle server above 3% CPU: report it |
 
 `image … built here on the first start` and `… copied from the head on the first start` are notes, not errors.
