@@ -13,7 +13,7 @@ stem = "qwen38"                     # 0.1.7's public stem (owned_by qwen38-engin
 
 # the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
 # with — a plus commit or tag; "" = the tree's current common/ (a living engine)
-common = ""
+common = "common-1.4.1"
 # model files that replace a common file of the same path (each with its reason). The server, its checks, the dev tools
 # and patch_check are common since the unification's Qwen move (12-02: the model's part in server/model.py,
 # chat_model.py + qwen_chat.py, media.py, serve.model.toml); core/common.h → model/consts.h, core/kv_pool common;
@@ -22,12 +22,14 @@ overrides = [
 ]
 # common files this engine's repo does not have (tools/export.sh leaves them out): the tests of the kernel libraries
 # it does not build (gemm, moe_common, latent, idxsel, mhc — their headers stay, except idxsel's: it does not compile
-# here); the expert library's EXL3 policy (no EXL3 weights here). The frame (core program / cache / spec / stage / step
-# / lanes, kernels/misc) is this engine's since update #4.
+# here); the expert library's EXL3 policy and its test binding (no EXL3 weights here). The frame (core program /
+# cache / spec / stage / step / lanes, kernels/misc) is this engine's since update #4.
 omit = [
   "engine/src/kernels/expert/fmt_exl3.cuh",
   "engine/src/kernels/idxsel/idxsel.cuh",
   "engine/src/kernels/idxsel/idxsel.h",
+  "engine/tests/bind/exl3lib.cpp",
+  "engine/tests/bind/exl3lib_k.cu",
   "engine/tests/bind/gemmlib.cpp",
   "engine/tests/bind/gemmlib_inst.cu",
   "engine/tests/bind/idxsel.cpp",

@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.0 — 2026-12-03
+- memory: NCCL sets up 2 channels instead of its default (up to 64) while P001 `rdma_ar` is on (the default: the all-reduces go over RDMA). About 1.5 GiB a rank less pinned host, device and heap memory (measured with NCCL 2.30 on another engine of the same common layer), which the KV pool takes. The all-gathers stay on NCCL here (P076 `rdma_gather` off), now on those 2 channels; the same sums and bytes. A `NCCL_MAX_NCHANNELS` already set wins
+- fix (server): a streamed reply's first chunk (the role chunk) goes out with the first generated token, as vLLM's, not before the prefill — a client that timed the first chunk read a time to first token of about 0 s; `bench_lite.py` read: a reply whose first token the parser hides gets its first token at its end (the bench's rule); `checks/server_check.py`: the model hook ANSWER_FRAME (default 0, as here)
+- fix (build): the engine's build at the start follows every file a compile reads (`patches.def` and other included files, not only `.h` / `.cuh`), so an update that changed only such a file no longer reuses the old objects
+- the common layer from `common-1.3.1` to `common-1.4.1`: the kernel library paths this engine runs keep their bits (the libraries checked against `common-1.3.1` without weights — linear, GEMM, index selection, EXL3: 453 cases, at the defaults and with every patch off). New there and not used here: an INT8 g32 linear copy, the EXL3 mcg codebook and K 2 tiles, `weights_done` and the load-memory line (`LoadMem`), the scheduler's hooks for a reply that opens its own blocks (off unless the model's chat sets them)
+- development tools: `engine/tests/lib_check.py` (the kernel libraries against a pinned common revision, bit for bit, no weights) and `test_lin_int8.py`; `mem_report.py` fills its slot before the position chunk; the tests' prompts default to the first of `/work/results/ref`, `/work/ref` that exists; `tools/watch.sh` calls a run clean only when both ranks' containers exited 0; timed runs (`agent.sh --gpu`, `tp2.sh`) keep builds off the node
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.3.1 — 2026-12-03
 - the common layer's memory field is now MemAvailable for every engine; this one already read it (no change here)
 
