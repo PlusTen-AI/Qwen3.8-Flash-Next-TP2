@@ -144,10 +144,12 @@ except ModuleNotFoundError as e:
 # whether work remains (the loop then does not wait for a request); place(eng, slot, plan) — a request took slot (its
 # caches continued, restored, shared or reset; plan: its prompt's media plan, None for a prompt without media), before
 # its first chunk: the slot's media state set — or cleared for a prompt without media (e.g. the rotary positions an
-# earlier prompt's images left there)
+# earlier prompt's images left there); release(item) — a media item whose prompt rows are all fed lets go of its
+# payload (the frame's rule without it: _release)
 FEED_SLOT = media is not None and "slot" in __import__("inspect").signature(media.feed).parameters
 MEDIA_IDLE = getattr(media, "idle", None) if media is not None else None
 MEDIA_PLACE = getattr(media, "place", None) if media is not None else None
+MEDIA_RELEASE = getattr(media, "release", None) if media is not None else None
 MEDIA_IDLE_S = 0.25  # the media side's work a loop pass (its gap between steps)
 
 LOOP_SPAN, LOOP_PERIOD = 256, 8  # loop guard: the last 256 thinking tokens repeat a pattern of ≤ 8 tokens
@@ -368,6 +370,26 @@ def _media_rows(P):
     """{first row of each feature run: (digest, group)} of a prompt with media (chat.Prompt.media), else {}"""
     pl = getattr(P, "media", None)
     return {sp.row: (pl.items[sp.item].digest, sp.group) for sp in pl.spans} if pl else {}
+
+
+def _release(item):
+    """the frame's rule for a fed media item (MODEL: media.release instead): every attribute holding a buffer — a numpy
+    array, a torch tensor, bytes — is set to None (the decoded pixels / patches the request no longer needs: host memory
+    is the GPU's on GB10); its digest, grid and the plan's spans stay (prefix reuse: _media_rows)"""
+    for k, v in list(getattr(item, "__dict__", {}).items()):
+        if isinstance(v, (bytes, bytearray, memoryview)) or hasattr(v, "nbytes"):
+            setattr(item, k, None)
+
+
+def _media_fed(pl, c1):
+    """after the feed of a chunk ending at c1: the items of plan pl whose rows all lie below c1 let go of their payload
+    (a request's rows are fed once — its read position only moves on, and a step that fails ends the request)"""
+    end = {}
+    for sp in pl.spans:
+        end[sp.item] = max(end.get(sp.item, 0), sp.row + sp.n)
+    for k, e in end.items():
+        if e <= c1:
+            (MEDIA_RELEASE or _release)(pl.items[k])
 
 
 def _mlcp(s, P):
@@ -714,6 +736,7 @@ class Scheduler:
             else:
                 media.feed(self.eng, P.media, c0, c1)
             s.media.update({k: v for k, v in _media_rows(P).items() if c0 <= k < c1})
+            _media_fed(P.media, c1)
         if c1 < len(P):
             # the next token goes with the chunk: the drafter writes its last row now (none held over), so a checkpoint
             # here holds the drafter's state as a later step from it expects (a restore = the cold read, drafts too)

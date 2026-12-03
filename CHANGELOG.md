@@ -2,6 +2,12 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.0 — 2026-12-04
+- images and video: a request's media let go once its prefill has fed them (the common layer's rule, after the chunk that ends an image's or video's rows), here through `server/media.py` `release`: an item's embeddings go once its prompt's embeddings are with the engine, not before — a prompt whose first image lies in a reused prefix and whose next one comes a chunk later still reads the first one's (the common default would have dropped them there: an error at that chunk for an image from the embeddings cache). Pixels go at the tower's end and the slot's copy once the prompt is read past its last image row, as before
+- `server.max_media_tokens` (new; default 0 = no cap here): a request's image / video tokens at most, counted on the expanded prompt before it is queued (400). This engine keeps its own limits, checked while the media are decoded (`vision.max_media_tokens` 65,536, `max_items` 32, `max_item_mb` 64), so it sets no default
+- the common layer from `common-1.4.2` to `common-1.5.0` (the two items above; new there and not used here: the `kernels/vision` ViT attention, compiled but never called — this engine's kernels and bits are unchanged)
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.1 — 2026-12-03
 - NCCL keeps its default channels here again (as in 1.3.x): the common layer's 2-channel rule now needs P076 `rdma_gather` on as well as P001 `rdma_ar`, and this engine's all-gathers run on NCCL (P076 off), so their channels stay NCCL's own. The same sums and bytes; NCCL's memory a rank is 1.3.x's (about 1.5 GiB more than 1.4.0, taken from the KV pool). A `NCCL_MAX_NCHANNELS` already set still wins
 - the common layer from `common-1.4.1` to `common-1.4.2` (that rule only)
