@@ -2,8 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.4.1 — 2026-12-03
+- NCCL keeps its default channels here again (as in 1.3.x): the common layer's 2-channel rule now needs P076 `rdma_gather` on as well as P001 `rdma_ar`, and this engine's all-gathers run on NCCL (P076 off), so their channels stay NCCL's own. The same sums and bytes; NCCL's memory a rank is 1.3.x's (about 1.5 GiB more than 1.4.0, taken from the KV pool). A `NCCL_MAX_NCHANNELS` already set still wins
+- the common layer from `common-1.4.1` to `common-1.4.2` (that rule only)
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.4.0 — 2026-12-03
-- memory: NCCL sets up 2 channels instead of its default (up to 64) while P001 `rdma_ar` is on (the default: the all-reduces go over RDMA). About 1.5 GiB a rank less pinned host, device and heap memory (measured with NCCL 2.30 on another engine of the same common layer), which the KV pool takes. The all-gathers stay on NCCL here (P076 `rdma_gather` off), now on those 2 channels; the same sums and bytes. A `NCCL_MAX_NCHANNELS` already set wins
+- memory: NCCL set up 2 channels instead of its default (up to 64) while P001 `rdma_ar` is on — meant for engines whose all-gathers go over RDMA too; this engine's stay on NCCL (P076 `rdma_gather` off), so the rule did not fit it and 1.4.1 takes it back here (NCCL's default channels, as in 1.3.x). The same sums and bytes either way
 - fix (server): a streamed reply's first chunk (the role chunk) goes out with the first generated token, as vLLM's, not before the prefill — a client that timed the first chunk read a time to first token of about 0 s; `bench_lite.py` read: a reply whose first token the parser hides gets its first token at its end (the bench's rule); `checks/server_check.py`: the model hook ANSWER_FRAME (default 0, as here)
 - fix (build): the engine's build at the start follows every file a compile reads (`patches.def` and other included files, not only `.h` / `.cuh`), so an update that changed only such a file no longer reuses the old objects
 - the common layer from `common-1.3.1` to `common-1.4.1`: the kernel library paths this engine runs keep their bits (the libraries checked against `common-1.3.1` without weights — linear, GEMM, index selection, EXL3: 453 cases, at the defaults and with every patch off). New there and not used here: an INT8 g32 linear copy, the EXL3 mcg codebook and K 2 tiles, `weights_done` and the load-memory line (`LoadMem`), the scheduler's hooks for a reply that opens its own blocks (off unless the model's chat sets them)
