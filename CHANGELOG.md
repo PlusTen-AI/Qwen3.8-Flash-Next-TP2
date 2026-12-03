@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.3.0 — 2026-12-03
+- `cluster.weights_on` (new; default `both` = as before): `head` / `worker` keeps the checkpoint's weight files on that node only — the other node reads its half from it over the CX7 link while the engine loads (TCP on the CX7 address, `cluster.weights_port` 29651) and keeps only the small files (config, tokenizer, template). The same bytes land in memory (rank 1's 53.3 GiB compared byte for byte with its own copy); serving is the same. The node with the files keeps what it read in the page cache while the next 16 GiB are read (both ranks load layer by layer and much of what one reads the other reads too), so its disk is read about once and the start takes about as long as with a copy on each node. After loading the reader closes its connections and the node with the files drops their pages; nothing stays busy (idle CPU 0.9 % / 0.4 %)
+- measured (Qwen, files on the worker): loading 39 → 40 s on the node that reads over the link and 37 → 38 s on the one with the files; the KV pool 36.5 → 36.2 GiB
+- `./start.sh download` fetches onto the node with the files and copies the small files to the other; `check` and the tensor table (made on the node with the files) follow the setting
+- the vision tower's weights (read by the server itself) come the same way (`server/wspan.py`); an image answered the same with the files on one node and on both
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag)
+
 ## 1.2.3 — 2026-12-02
 - fix: `/health` answered 500 right after the start (the memory guard's per-node free memory was NaN until its first reading, which JSON cannot carry); those values are now `null` until measured
 

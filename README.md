@@ -170,7 +170,7 @@ reused):
 - **Python ≥ 3.11** on both hosts (standard library only; nothing is installed on the hosts).
 - **The whole machine**: no other GPU process and about **100 GiB** available on each Spark while running
   (`./start.sh check` says); the caches take what the model leaves, less `server.memory_free_gib`.
-- **Disk**: the checkpoint (~95 GiB) at the same path on both, and ~25 GB for the image on each.
+- **Disk**: the checkpoint (~95 GiB) at the same path on both (or its weight files on one only: `cluster.weights_on`), and ~25 GB for the image on each.
 
 ## Quick start (on the head)
 
@@ -222,7 +222,7 @@ weights = "/home/user/models/Qwen3.8-Flash-Next-FP4-Local"   # same path on both
 
 4. **Image**: `qwen38-plus:<first 8 of the Dockerfile's sha256>` (NGC PyTorch 26.07, CUDA 13.3), built on the head
    when missing and sent to the worker (`docker save | load`), so both run the very same image. A tensor table is made
-   once per checkpoint; the checkpoint must be the same files on both nodes.
+   once per checkpoint; the checkpoint must be the same files on both nodes (with `cluster.weights_on`: its weight files on one).
 5. **Launch**: rank 1, then rank 0, as containers `qwen38-tp2-plus`. The first start on a machine compiles the engine
    into `<work>/cache`. Loading takes ~40 s a rank, then the vision tower's peak memory is taken with the largest
    picture and video, then the KV pool.
@@ -283,6 +283,7 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
 | `cluster.gid_index` | `-1` | RoCE v2 GID index; -1 = read from the device |
 | `cluster.nccl_port`, `link_port` | `29611` (+1, +2), `29650` | TCP ports on the CX7 addresses (+2: the vision tower's NCCL) |
 | `paths.weights` | **required** | The checkpoint folder, the same path on both machines |
+| `cluster.weights_on` | `both` | Where the checkpoint's weight files are: `both` = a copy on each node; `head` / `worker` = on that node only — the other reads its half from it over the CX7 link while loading (`cluster.weights_port`, `29651`; the start takes longer, serving is the same) and keeps only the small files (config, tokenizer, template) |
 | `paths.work` | `.work` | Build cache, logs, tensor table |
 | `paths.worker_repo` | same as the head | Where the repo is copied on the worker |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port (`server.host` 0.0.0.0); with a key, `/v1/*` needs `Authorization: Bearer <key>` |
@@ -456,7 +457,7 @@ their earlier names `route_fast`, `ar_split_attn` and `ar_overlap`.
 | `ssh <worker> failed` | Key login from the head to the worker is needed (`ssh -o BatchMode=yes <worker> true`) |
 | `<worker>:<dir> exists and is not this repo` | Set `paths.worker_repo` to another folder on the worker |
 | `rail N: … are not on one subnet` | The CX7 addresses of a rail are on different subnets; check the cable and the addresses |
-| `the checkpoint differs between the nodes` | The same files must be at `paths.weights` on both |
+| `the checkpoint differs between the nodes` | The same files must be at `paths.weights` on both (with `cluster.weights_on`: the weight files on that node, the small files on the other) |
 | `already running` | `./stop.sh` first, or `./start.sh restart` |
 | `rank N stopped … — both ranks are down` | See the rank's log in `<work>/results/serve/` |
 | `not ready in 900 s` | Another process holds memory or the GPU (`./start.sh check`); or raise `server.start_timeout` |
