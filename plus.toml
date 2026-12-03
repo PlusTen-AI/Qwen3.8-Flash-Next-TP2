@@ -13,7 +13,7 @@ stem = "qwen38"                     # 0.1.7's public stem (owned_by qwen38-engin
 
 # the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
 # with — a plus commit or tag; "" = the tree's current common/ (a living engine)
-common = "common-1.4.2"
+common = "common-1.5.0"
 # model files that replace a common file of the same path (each with its reason). The server, its checks, the dev tools
 # and patch_check are common since the unification's Qwen move (12-02: the model's part in server/model.py,
 # chat_model.py + qwen_chat.py, media.py, serve.model.toml); core/common.h → model/consts.h, core/kv_pool common;

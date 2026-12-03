@@ -19,6 +19,11 @@ Scheduler side (rank 0's scheduler thread, every engine call through the command
   feed(eng, plan, c0, c1, slot)  before the first prompt chunk with media rows: the plan's jobs finished (the queue's
                           order: the jobs before them first), the embeddings concatenated in row order and given to
                           the engine (media_src, rank 0 only)
+  release(item)           (the frame's call after a chunk, for an item whose rows all lie before its end) the item's
+                          embeddings let go once its plan was fed: feed gives the engine every item's rows at the plan's
+                          first chunk with media rows, which can come after an earlier item's rows were passed (a prefix
+                          reused past them), so an item not fed yet keeps them. Items never hold pixels (a job does,
+                          until the tower's end); key (digest) and m (grid) stay
 The tower is split over both ranks (vision_tower.TP, its own NCCL on cluster.nccl_port + 2) and runs only in the
 engine's call order, so its collectives never overlap the engine's. Its peak working memory (and, on rank 0, the
 embeddings cache's and one request's embeddings') is taken at start (Tower.profile, start()) before the KV pool.
@@ -74,6 +79,7 @@ class Item:
     key: tuple
     emb: torch.Tensor = None  # [tokens, 2560] bf16 (cache hit, or the job's when done)
     job: Job = None
+    fed: bool = False      # its plan's embeddings are with the engine, or all its plan's rows lay in a reused prefix
 
     @property
     def digest(self):
@@ -352,7 +358,11 @@ def feed(eng, plan, c0, c1, slot=None):
     if st is None or st.plan is not plan or st.fed:
         return
     i = bisect.bisect_left(plan.rows, c0)
-    if i >= len(plan.rows) or plan.rows[i] >= c1:
+    if i >= len(plan.rows):  # every media row in the reused prefix: nothing to give, the items' embeddings not needed
+        for it in plan.items:
+            it.fed = True
+        return
+    if plan.rows[i] >= c1:
         return
     for it in plan.items:
         if it.emb is None:
@@ -363,3 +373,14 @@ def feed(eng, plan, c0, c1, slot=None):
     torch.cuda.current_stream().synchronize()  # done before the engine's stream reads it
     getattr(eng, "eng", eng).media_src(slot, emb)
     st.fed, st.emb = True, emb
+    for it in plan.items:
+        it.fed = True
+
+
+def release(item):
+    """The frame's media.release (scheduler._media_fed: after a chunk, an item whose prompt rows all lie before its end):
+    its embeddings (and its job, which holds them too) let go once its plan was fed — the slot keeps the concatenation
+    until idle gives it back. An item not fed yet keeps them: feed still reads every item of the plan (the frame's own
+    rule would drop item.emb here, and a cached item has no job to take it from again)."""
+    if item.fed:
+        item.emb = item.job = None

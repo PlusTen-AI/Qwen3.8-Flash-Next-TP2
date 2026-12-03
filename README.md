@@ -45,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.4.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.5.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
@@ -299,6 +299,7 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
 | `decode.drafts` (was `server.draft_depth`) | `4` | MTP drafts a round (1 … 15) |
 | `server.drain_seconds` | `30` | Time running requests get on stop |
 | `server.plain_specials` | `true` | Special-token text a client wrote stays text (see API) |
+| `server.max_media_tokens` | `0` | A request's image / video tokens at most, counted on the expanded prompt (more: 400); 0 = only `vision.max_media_tokens` below |
 | `decode.copy` | `true` | Copy rounds (P168): a request decoding alone whose reply repeats text of its history verifies that text's continuation instead of the MTP drafts — greedy: the same tokens; sampled: the same distribution |
 | `decode.copy_rows` / `copy_match` | `16` / `8` | Verify rows of a copy round at most (2 … 16, the GDN verify records); tokens the reply must repeat before a copy is tried |
 | `model.yarn_factor` | `4.0` | YaRN factor of the attention layers' RoPE (≤ 1 = off, the checkpoint's own 262,144 positions); `server.context` ≤ 262,144 × factor |
