@@ -45,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.6.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.2** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
@@ -333,23 +333,24 @@ layers 32 … 39.
 - **Memory**: each pass past the first keeps its own caches for the looped layers, so a token takes more KV and the
   pool holds fewer tokens; the start line says how much on each node.
 
-To turn it on, put both files in the checkpoint folder's `loop/` (`<weights>` = `paths.weights`), on the node with the
-weight files — with `cluster.weights_on = "both"` (the default) on both machines, with `"head"` / `"worker"` on that
-one only (the other rank gets the adapter's bytes while loading, as it gets its half of the checkpoint) — then set
-the path:
-
-```sh
-hf download sliderforthewin/Looped-Qwen3.8-Flash-Next ckpt_final.safetensors ckpt_final.json \
-  --revision a54edcdd16e8336bb41bb128c9a1451f8b56bc1b --local-dir <weights>/loop
-sha256sum <weights>/loop/ckpt_final.safetensors   # 43d88b48fac6721978301cb424fdf7fffc5617653df03fd211b2a4fa467aca81
-rsync -a <weights>/loop <worker>:<weights>/       # weights_on "both" only: the worker's copy
-```
+To turn it on, set the path, then fetch the files:
 
 ```toml
 # serve.local.toml
 [loop]
 adapter = "loop/ckpt_final.safetensors"   # relative to the checkpoint folder (or a full path in it); .json beside it
 ```
+
+```sh
+./start.sh download   # the checkpoint if missing, then the adapter
+```
+
+`./start.sh download` fetches both files of that commit into the checkpoint folder at that path (`loop/` of
+`paths.weights`) inside the engine image, as it fetches the checkpoint (nothing is installed on the host), checks
+their sha256 (`43d88b48fac6…` for the `.safetensors`, the one its `.json` names) and keeps them when they are already
+there. They go where the weight files are: with `cluster.weights_on = "both"` (the default) on both machines, with
+`"head"` / `"worker"` on that one only (the other rank gets the adapter's bytes while loading, as it gets its half of
+the checkpoint). With `loop.adapter` empty it fetches nothing for the loop.
 
 `./start.sh restart` then prints `[loop] on · loop/ckpt_final.safetensors
 (/models/<checkpoint>/loop/ckpt_final.safetensors) · sha256 43d88b48fac6 (sliderforthewin/Looped-Qwen3.8-Flash-Next @

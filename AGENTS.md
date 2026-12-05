@@ -96,10 +96,11 @@ as downloaded), so the person decides what happens to the partial folder.
 
 Nothing else is needed beside the checkpoint: the MTP draft head and the vision tower are in it.
 
-Loop adapter (only if the person asked for it in question 4): run the README's "Loop adapter" commands — the two
-files into the checkpoint folder's `loop/` (`<paths.weights>/loop/`) where the weight files are (both machines with
-`weights_on = "both"`, else that one machine only), the sha256 as shown — and add
-`[loop] adapter = "loop/ckpt_final.safetensors"` to `serve.local.toml`. The start then prints a `[loop] on · …` line;
+Loop adapter (only if the person asked for it in question 4): add `[loop] adapter = "loop/ckpt_final.safetensors"` to
+`serve.local.toml`, then run `./start.sh download` — it fetches the adapter's two files (inside the engine image, never
+on the host) into the checkpoint folder's `loop/` where the weight files are (both machines with `weights_on = "both"`,
+else that one machine only), checks their sha256 and ends with a `[download] … loop/ckpt_final.safetensors …` line
+(files already there are kept). The start then prints a `[loop] on · …` line;
 a `[loop]` error names the rank and what is missing or wrong there. At hand-over, say that the loop adapter is on.
 
 ## 4. Check
