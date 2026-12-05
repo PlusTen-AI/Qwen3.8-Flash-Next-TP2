@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.6.2 — 2026-12-06
+- `./start.sh download` fetches the loop adapter when it is on (`[loop] adapter` set: both files of `sliderforthewin/Looped-Qwen3.8-Flash-Next` @ `a54edcd` at that path in the checkpoint folder, in the image, sha256-checked, where the weight files are per `cluster.weights_on`; kept when already there; nothing when off) — common: model hook `download_extra(S)`
+
 ## 1.6.1 — 2026-12-06
 - common: step_prof: stage lines in fixed regions (a model's own lines no longer run past the table); Qwen: the loop adapter option
 - image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

@@ -65,13 +65,15 @@ def init_extra(S):
 # (engine/src/model/loop.cc adapter_file) and that rank checks nothing (the launcher's Q38_WEIGHTS_FROM: no checkpoint
 # here). loop.adapter relative to the checkpoint folder ("loop/ckpt_final.safetensors" → /models/<checkpoint>/loop/… in
 # the container) or a full path inside it; a path under /work (the container's paths.work) for development and the
-# tests. Its .json (loop_config, sha256) beside it. (server/control.py's EXTRA_FILES hook is for a file that is normally
-# there — a missing one turns a patch off, warned at every start, and ./start.sh download fetches it for everyone — not
-# for an option that is off by default.)
+# tests. Its .json (loop_config, sha256) beside it. ./start.sh download fetches both there when loop.adapter is set
+# (download_extra below; nothing when it is off). (server/control.py's EXTRA_FILES hook is for a file that is normally
+# there — a missing one turns a patch off, warned at every start — not for an option that is off by default.)
 LOOP_PASSES = (1, 8)  # loop.passes: 1 … the adapter's max_passes (its .json; 2 = what it was tuned for)
 # the release this engine follows (repo, commit, file, bytes, sha256): the start line names it when the file is this one
 LOOP_RELEASE = ("sliderforthewin/Looped-Qwen3.8-Flash-Next", "a54edcdd16e8336bb41bb128c9a1451f8b56bc1b",
                 "ckpt_final.safetensors", 280990760, "43d88b48fac6721978301cb424fdf7fffc5617653df03fd211b2a4fa467aca81")
+# its .json at that commit (file, sha256; it names the .safetensors' sha256 above) — ./start.sh download (download_extra)
+LOOP_JSON = ("ckpt_final.json", "b456965c35dcf15d9330eb2aafbd81dbe297bd7e0803e3c0b5e1231e9c89282e")
 # the adapter's .json loop_config this engine runs (the release's v3 schema)
 LOOP_SCHEMA = {"mode": "gated_workspace", "core_start": 16, "core_end": 32, "hidden_size": 2560, "hc_count": 4}
 WORK_MOUNT = "/work"  # paths.work in every container (server/control.py run, tools/agent.sh, tools/tp2.sh)
@@ -100,6 +102,44 @@ def _loop_fail(msg):
     qlog.fail("loop", (f"rank {r}: " if r is not None else "") + msg)
 
 
+def _loop_place(raw, cd, hw, what):
+    """loop.adapter (raw, set) → (its path relative to the checkpoint folder, "" for a development path under /work; its
+    path in the container). cd: the checkpoint folder in the container, hw: paths.weights on the host ("" unknown)."""
+    if raw.startswith("~"):
+        _loop_fail(f"{what}adapter {raw}: ~ is not the host's home in the containers — write it relative to the "
+                   "checkpoint folder (e.g. loop/ckpt_final.safetensors) or in full")
+    n = os.path.normpath(raw)
+
+    def inside(d):
+        return bool(d) and (n == d or n.startswith(d + os.sep))
+    if os.path.isabs(n) and inside(cd):  # (as the container sees it)
+        return os.path.relpath(n, cd), n
+    if os.path.isabs(n) and inside(WORK_MOUNT):  # (development, the tests)
+        return "", n
+    if os.path.isabs(n) and inside(hw):  # a full host path inside paths.weights
+        return os.path.relpath(n, hw), os.path.join(cd, os.path.relpath(n, hw))
+    if os.path.isabs(n) or n == ".." or n.startswith(".." + os.sep) or not cd:
+        _loop_fail(f"{what}adapter {raw} is not inside the checkpoint folder ({hw or cd or '?'}): the containers see "
+                   "that folder and nothing else beside it — put the adapter's files there (e.g. its loop/) and write "
+                   "the path relative to it")
+    return n, os.path.join(cd, n)
+
+
+def download_extra(S):
+    """./start.sh download (server/control.py): the loop adapter's release (LOOP_RELEASE, its .safetensors and .json)
+    at loop.adapter in the checkpoint folder, the .json beside it — [] when the loop is off (or a development path
+    under /work). → [(repo, revision, file, dest relative to the checkpoint folder, sha256)]"""
+    raw = S["loop"]["adapter"].strip()
+    if not raw:
+        return []
+    hw = os.path.normpath(S["paths"]["weights"])
+    rel, _ = _loop_place(raw, f"/models/{os.path.basename(hw)}", hw, "loop.")
+    if not rel:
+        return []
+    repo, rev, name, _, oid = LOOP_RELEASE
+    return [(repo, rev, name, rel, oid), (repo, rev, LOOP_JSON[0], os.path.splitext(rel)[0] + ".json", LOOP_JSON[1])]
+
+
 def loop(S=None):
     """The loop adapter as the engine takes it: (its .safetensors as the container sees it, "" = off; passes; the start
     line's words, "" when off). S: the settings (loop.adapter, loop.passes); None: the tests' environment —
@@ -121,24 +161,7 @@ def loop(S=None):
     raw = raw.strip()
     if not raw:
         return "", passes, ""
-    if raw.startswith("~"):
-        _loop_fail(f"{what}adapter {raw}: ~ is not the host's home in the containers — write it relative to the "
-                   "checkpoint folder (e.g. loop/ckpt_final.safetensors) or in full")
-    cd, n = _ckpt_dir(S), os.path.normpath(raw)
-    hw = os.path.normpath(S["paths"]["weights"]) if S else ""
-
-    def inside(d):
-        return bool(d) and (n == d or n.startswith(d + os.sep))
-    if os.path.isabs(n) and (inside(cd) or inside(WORK_MOUNT)):  # (as the container sees it; /work: development)
-        f = n
-    elif os.path.isabs(n) and inside(hw):  # a full host path inside paths.weights
-        f = os.path.join(cd, os.path.relpath(n, hw))
-    elif os.path.isabs(n) or n == ".." or n.startswith(".." + os.sep) or not cd:
-        _loop_fail(f"{what}adapter {raw} is not inside the checkpoint folder ({hw or cd or '?'}): the containers see "
-                   "that folder and nothing else beside it — put the adapter's files there (e.g. its loop/) and write "
-                   "the path relative to it")
-    else:
-        f = os.path.join(cd, n)
+    _, f = _loop_place(raw, _ckpt_dir(S), os.path.normpath(S["paths"]["weights"]) if S else "", what)
     here = not os.environ.get("Q38_WEIGHTS_FROM")  # this node has the checkpoint's files (cluster.weights_on)
     key = (raw, passes, f, here)
     if key in _loop_seen:
