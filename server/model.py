@@ -1,8 +1,11 @@
 """The model's part of the server process (server/main.py, server/control.py, checks/ and engine/tests read it; the
 rest of server/ is model-independent — docs/iface.md §2). Import has no side effects, stdlib only."""
+import hashlib
+import json
 import os
 import sys
 import time
+import types
 
 NAME = "Qwen3.8-Flash-Next"  # the banner's engine name
 
@@ -32,16 +35,161 @@ def draft_args(S):
 
 def init_extra(S):
     """init's cfg.extra: YaRN (serve.model.toml [model]), rank0_gib (kv_pool_init: what rank 0 keeps beyond
-    memory_free_gib — 0, as 0.1.7: the vision tower's peak is already held when the pool is taken). S None (tests):
-    the serving YaRN. Refuses a context past 262,144 × the YaRN factor."""
+    memory_free_gib — 0, as 0.1.7: the vision tower's peak is already held when the pool is taken), the loop adapter
+    (loop_adapter: its file in the container, "" = off; loop_passes — loop() below). S None (tests): the serving YaRN,
+    the loop from the tests' environment. Refuses a context past 262,144 × the YaRN factor. Rank 0 of the server says
+    the loop's line when it is on."""
+    f, passes, note = loop(S)
+    lp = {"loop_adapter": f, "loop_passes": passes}
     if S is None:
-        return {"yarn_factor": 4.0, "yarn_ramp": YARN_BASE, "rank0_gib": 0.0}
+        return {"yarn_factor": 4.0, "yarn_ramp": YARN_BASE, "rank0_gib": 0.0, **lp}
     md, ctx = S["model"], S["server"]["context"]
     if ctx > YARN_BASE * max(1.0, float(md["yarn_factor"])):
         import qlog
         qlog.fail("serve", f"server.context {ctx:,} is past 262,144 × model.yarn_factor {md['yarn_factor']} — raise "
                            "the factor (4 for 1,048,576) or lower the context")
-    return {"yarn_factor": float(md["yarn_factor"]), "yarn_ramp": int(md["yarn_ramp"]), "rank0_gib": 0.0}
+    if note and getattr(getattr(sys.modules.get("__main__"), "a", None), "rank", None) == 0:
+        import qlog
+        g, tb, sb = loop_memory(S)
+        qlog.ok("loop", f"on · {note} · each node +{g:.1f} GiB, +{tb:,} B a token, +{sb / 2**20:.0f} MiB a slot")
+    return {"yarn_factor": float(md["yarn_factor"]), "yarn_ramp": int(md["yarn_ramp"]), "rank0_gib": 0.0, **lp}
+
+
+# ---- the loop adapter (serve.model.toml [loop]; docs/loop.md) -------------------------------------------------------
+# A community fine-tune of this checkpoint: the middle layers 16 … 31 run `passes` times (LoRA and per-pass deltas, a
+# gated workspace between the passes), LoRA on 32 … 39. Off (loop.adapter ""): the official model, bit for bit — the
+# engine never reads the file. On: every request goes through it (no second model ID, no per-request switch).
+# Where the files are: in the checkpoint folder (e.g. <paths.weights>/loop/), so they follow cluster.weights_on as the
+# checkpoint's own files do — "both": each rank checks and reads its own copy; "head" / "worker": only that node has
+# them, its rank checks them here and its engine reads them, the other rank's engine takes the bytes at init
+# (engine/src/model/loop.cc adapter_file) and that rank checks nothing (the launcher's Q38_WEIGHTS_FROM: no checkpoint
+# here). loop.adapter relative to the checkpoint folder ("loop/ckpt_final.safetensors" → /models/<checkpoint>/loop/… in
+# the container) or a full path inside it; a path under /work (the container's paths.work) for development and the
+# tests. Its .json (loop_config, sha256) beside it. (server/control.py's EXTRA_FILES hook is for a file that is normally
+# there — a missing one turns a patch off, warned at every start, and ./start.sh download fetches it for everyone — not
+# for an option that is off by default.)
+LOOP_PASSES = (1, 8)  # loop.passes: 1 … the adapter's max_passes (its .json; 2 = what it was tuned for)
+# the release this engine follows (repo, commit, file, bytes, sha256): the start line names it when the file is this one
+LOOP_RELEASE = ("sliderforthewin/Looped-Qwen3.8-Flash-Next", "a54edcdd16e8336bb41bb128c9a1451f8b56bc1b",
+                "ckpt_final.safetensors", 280990760, "43d88b48fac6721978301cb424fdf7fffc5617653df03fd211b2a4fa467aca81")
+# the adapter's .json loop_config this engine runs (the release's v3 schema)
+LOOP_SCHEMA = {"mode": "gated_workspace", "core_start": 16, "core_end": 32, "hidden_size": 2560, "hc_count": 4}
+WORK_MOUNT = "/work"  # paths.work in every container (server/control.py run, tools/agent.sh, tools/tp2.sh)
+_loop_seen = {}       # (adapter, passes, its container path, here) → loop()'s answer: the file is hashed once a process
+
+
+def _running_settings():
+    """The running server's settings (server/main.py's S, loaded before its start check reads the memory hooks), None
+    elsewhere (the tests, the tools, the launcher)."""
+    S = getattr(sys.modules.get("__main__"), "S", None)
+    return S if isinstance(S, dict) and "loop" in S else None
+
+
+def _ckpt_dir(S):
+    """The checkpoint folder in the container: server/main.py's --model (the tests' too), else /models/<the name of
+    paths.weights> (server/control.py's mount); "" when unknown."""
+    m = getattr(getattr(sys.modules.get("__main__"), "a", None), "model", None)
+    if m:
+        return os.path.normpath(m)
+    return f"/models/{os.path.basename(S['paths']['weights'].rstrip('/'))}" if S else ""
+
+
+def _loop_fail(msg):
+    import qlog
+    r = getattr(getattr(sys.modules.get("__main__"), "a", None), "rank", None)
+    qlog.fail("loop", (f"rank {r}: " if r is not None else "") + msg)
+
+
+def loop(S=None):
+    """The loop adapter as the engine takes it: (its .safetensors as the container sees it, "" = off; passes; the start
+    line's words, "" when off). S: the settings (loop.adapter, loop.passes); None: the tests' environment —
+    Q38_LOOP_ADAPTER (relative to the checkpoint folder, or a path in the container), Q38_LOOP_PASSES. Refuses passes
+    outside 1 … 8, a path outside the checkpoint folder (and /work); on a node with the checkpoint's files also passes
+    past the adapter's max_passes, a missing file or .json, another loop_config, and a file whose sha256 is not the one
+    its .json names (a broken copy). A node without them (cluster.weights_on, Q38_WEIGHTS_FROM) checks no file: its
+    engine takes the bytes from the other rank."""
+    if S is None:
+        raw, p, what = os.environ.get("Q38_LOOP_ADAPTER", ""), os.environ.get("Q38_LOOP_PASSES", "2"), "Q38_LOOP_"
+    else:
+        raw, p, what = S["loop"]["adapter"], S["loop"]["passes"], "loop."
+    try:
+        passes = int(p)
+    except ValueError:
+        _loop_fail(f"{what}passes {p!r} is not a number")
+    if not LOOP_PASSES[0] <= passes <= LOOP_PASSES[1]:
+        _loop_fail(f"{what}passes must be {LOOP_PASSES[0]} … {LOOP_PASSES[1]}, got {passes}")
+    raw = raw.strip()
+    if not raw:
+        return "", passes, ""
+    if raw.startswith("~"):
+        _loop_fail(f"{what}adapter {raw}: ~ is not the host's home in the containers — write it relative to the "
+                   "checkpoint folder (e.g. loop/ckpt_final.safetensors) or in full")
+    cd, n = _ckpt_dir(S), os.path.normpath(raw)
+    hw = os.path.normpath(S["paths"]["weights"]) if S else ""
+
+    def inside(d):
+        return bool(d) and (n == d or n.startswith(d + os.sep))
+    if os.path.isabs(n) and (inside(cd) or inside(WORK_MOUNT)):  # (as the container sees it; /work: development)
+        f = n
+    elif os.path.isabs(n) and inside(hw):  # a full host path inside paths.weights
+        f = os.path.join(cd, os.path.relpath(n, hw))
+    elif os.path.isabs(n) or n == ".." or n.startswith(".." + os.sep) or not cd:
+        _loop_fail(f"{what}adapter {raw} is not inside the checkpoint folder ({hw or cd or '?'}): the containers see "
+                   "that folder and nothing else beside it — put the adapter's files there (e.g. its loop/) and write "
+                   "the path relative to it")
+    else:
+        f = os.path.join(cd, n)
+    here = not os.environ.get("Q38_WEIGHTS_FROM")  # this node has the checkpoint's files (cluster.weights_on)
+    key = (raw, passes, f, here)
+    if key in _loop_seen:
+        return _loop_seen[key]
+    if not here:
+        note = (f"{raw}{'' if raw == f else ' (' + f + ')'} · on the node with the checkpoint (cluster.weights_on), "
+                f"checked and read there · layers {LOOP_SCHEMA['core_start']} … {LOOP_SCHEMA['core_end'] - 1} × "
+                f"{passes} pass{'es' if passes > 1 else ''}")
+        _loop_seen[key] = (f, passes, note)
+        return _loop_seen[key]
+    js = os.path.splitext(f)[0] + ".json"
+    for x in (f, js):
+        if not os.path.isfile(x):
+            _loop_fail(f"{what}adapter {raw}: {x} not found on this node (the container's view of the checkpoint "
+                       "folder; the .safetensors and its .json where the checkpoint's weight files are — both nodes "
+                       "with cluster.weights_on both)")
+    try:
+        with open(js) as fh:
+            meta = json.load(fh)
+        lc = meta["loop_config"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        _loop_fail(f"{js}: not the adapter's .json ({e})")
+    off = {k: lc.get(k) for k, v in LOOP_SCHEMA.items() if lc.get(k) != v}
+    if off:
+        _loop_fail(f"{js}: loop_config {off} — this engine runs {LOOP_SCHEMA}")
+    mx = int(lc.get("max_passes", LOOP_PASSES[1]))
+    if passes > mx:
+        _loop_fail(f"{what}passes {passes}: the adapter takes at most {mx} (its .json max_passes)")
+    h = hashlib.sha256()
+    with open(f, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 22), b""):
+            h.update(b)
+    h = h.hexdigest()
+    if meta.get("sha256") and h != meta["sha256"]:
+        _loop_fail(f"{f}: sha256 {h[:12]} is not the {str(meta['sha256'])[:12]} its .json names — a broken or partial "
+                   "copy")
+    rel_txt = (f"{LOOP_RELEASE[0]} @ {LOOP_RELEASE[1][:7]}" if h == LOOP_RELEASE[4] else
+               f"not {LOOP_RELEASE[0]} @ {LOOP_RELEASE[1][:7]}, the release this engine was checked with")
+    note = (f"{raw}{'' if raw == f else ' (' + f + ')'} · sha256 {h[:12]} ({rel_txt}) · layers "
+            f"{lc['core_start']} … {lc['core_end'] - 1} × {passes} pass{'es' if passes > 1 else ''}")
+    _loop_seen[key] = (f, passes, note)
+    return _loop_seen[key]
+
+
+def loop_memory(S=None):
+    """What the loop adds on one rank: (GiB, bytes a token, bytes a slot) — zeros when off. S None: the running
+    server's settings, else the tests' environment (loop())."""
+    f, passes, _ = loop(S if S is not None else _running_settings())
+    if not f:
+        return 0.0, 0, 0
+    return LOOP_GIB, (passes - 1) * LOOP_TOKEN_BYTES, (passes - 1) * LOOP_SLOT_BYTES
 
 
 def wrap(eng, rank, S):
@@ -68,11 +216,32 @@ SLOT_BYTES = 0     # (the GDN state is in ENGINE_GIB's 17, as 0.1.7 counted it)
 MEM_GROUPS = []
 NEED_MEM_GIB = 100  # MemAvailable (GiB) a node needs before a start (./start.sh check)
 WEIGHT_GLOBS = ("tensors/*.safetensors",)  # the checkpoint's weight files
+# the loop adapter on (loop.adapter set; loop_memory below), per rank: each pass past the first keeps caches of its own
+# for the core layers 16 … 31 — their 4 QSA layers' rows a token (4 × 1,344 B) and their 12 GDN layers' state, conv
+# history and verify records a slot (12 × (1.5 MiB + 30 KiB + 2 × 427,520 B) = 29,503,488 B, the engine's
+# loop_slot_bytes); once: the adapter's tensors and the passes' workspaces — the engine's loop_gib, 0.43 GiB at a
+# 2,048-row chunk (measured), ~1.03 at 16,384 (computed), scaled with the chunk above (docs/loop.md §memory)
+LOOP_TOKEN_BYTES = 4 * 1344
+LOOP_SLOT_BYTES = 12 * (24 * 128 * 128 * 4 + 5120 * 3 * 2 + 2 * 427520)
+LOOP_GIB = 1.05    # at a 16,384-row chunk
 
 
 def engine_gib(chunk, rank=0):
-    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows."""
-    return ENGINE_GIB + max(0, chunk - 16384) * CHUNK_GIB / 4096
+    """GiB one rank takes before its caches at a prefill chunk of `chunk` rows (+ the loop adapter's when it is on)."""
+    return (ENGINE_GIB + max(0, chunk - 16384) * CHUNK_GIB / 4096
+            + loop_memory()[0] * max(1.0, chunk / 16384))
+
+
+class _Hooks(types.ModuleType):
+    """server/main.py's start check (before init) and the tests read model.TOKEN_BYTES / SLOT_BYTES: the module's own
+    values above (the plain model's) plus the loop's extra passes when it is on — the running server's settings, else
+    the tests' environment (loop_memory). Properties of this module's class, so the names stay plain module values
+    for everything else (docs/iface.md §2's hooks)."""
+    TOKEN_BYTES = property(lambda m: TOKEN_BYTES + loop_memory()[1])
+    SLOT_BYTES = property(lambda m: SLOT_BYTES + loop_memory()[2])
+
+
+sys.modules[__name__].__class__ = _Hooks
 
 
 # (server/control.py) download variants and the files they share: none (0.1.7's download: paths.weights_repo only)

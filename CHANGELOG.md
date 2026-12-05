@@ -2,6 +2,13 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.6.1 — 2026-12-06
+- common: step_prof: stage lines in fixed regions (a model's own lines no longer run past the table); Qwen: the loop adapter option
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
+## 1.6.0 — 2026-12-06
+- the loop adapter, a server setting (new, off by default): `[loop] adapter` (the `.safetensors` of `sliderforthewin/Looped-Qwen3.8-Flash-Next` @ `a54edcd` in the checkpoint folder, e.g. `loop/ckpt_final.safetensors`, its `.json` beside it; it follows `cluster.weights_on` as the checkpoint does — with `head` / `worker` only that node has it and the other rank gets its bytes at load) and `passes` (2; 1 … 8), also `Q38_LOOP_ADAPTER` / `Q38_LOOP_PASSES`. On, every request runs the middle layers 16 … 31 `passes` times with the adapter — a community fine-tune: the answers are not the official model's; off (`""`): the official model, bit for bit, the file never read. No second model ID, no per-request switch. Each rank with the checkpoint's files checks the adapter at start (inside the checkpoint folder, its `.json`, the sha256 the `.json` names) and the start prints a `[loop] on · …` line; the start's memory check counts the extra passes' caches. README "Loop adapter", docs/loop.md
+
 ## 1.5.1 — 2026-12-06
 - common: the latest common layer — engines are no longer pinned to a common version; outputs at the defaults unchanged
 - image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

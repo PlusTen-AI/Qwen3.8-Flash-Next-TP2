@@ -43,3 +43,10 @@ weights = "/home/user/models/Qwen3.8-Flash-Next-FP4-Local"
 # [vision]
 # enabled = true                    # image / video input (the vision tower on both machines)
 # fetch_urls = false                # also fetch http(s):// media URLs (else data: URLs only)
+
+# [loop]
+# adapter = ""                      # the loop adapter (README "Loop adapter"), a community fine-tune: "" = off (the
+#                                   # official model); on = its .safetensors in the checkpoint folder, relative to
+#                                   # it, e.g. "loop/ckpt_final.safetensors" (its .json beside it; where the weight
+#                                   # files are, as cluster.weights_on)
+# passes = 2                        # how many times layers 16 … 31 run, 1 … 8

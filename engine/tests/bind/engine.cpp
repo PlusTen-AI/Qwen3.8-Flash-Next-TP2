@@ -92,13 +92,39 @@ py::dict init(const py::dict& cfg) {
   c.ndraft = k.draft ? k.draft_n : 4;
   c.yarn_factor = std::stod(k.get("yarn_factor", "1.5625")), c.yarn_ramp = std::stoi(k.get("yarn_ramp", "262144"));
   c.kv_pool = k.pool;
+  // the loop adapter (server/model.py init_extra; docs/loop.md): its file in the container ("" = off), the passes
+  c.loop_adapter = k.get("loop_adapter", "");
+  c.loop_passes = std::stoi(k.get("loop_passes", "1"));
   g_rank0_gib = std::stod(k.get("rank0_gib", "0"));
   {
     py::gil_scoped_release nogil;
     E = std::make_unique<Engine>(c);
     g_pen.assign(k.slots, PenSeen{nullptr, nullptr, nullptr});
   }
-  return ifb::facts(k.world, kVocab, kGdnRecRows, c.mtp ? c.ndraft : 0);
+  py::dict f = ifb::facts(k.world, kVocab, kGdnRecRows, c.mtp ? c.ndraft : 0);
+  // docs/loop.md §memory: what the loop adds on this rank (passes 1 and zeros when off)
+  const Engine::LoopFacts lf = E->loop_facts();
+  f["loop_passes"] = lf.passes;
+  f["loop_token_bytes"] = lf.token_bytes;
+  f["loop_slot_bytes"] = lf.slot_bytes;
+  f["loop_ckpt_bytes"] = lf.ckpt_bytes;
+  f["loop_gib"] = lf.gib;
+  return f;
+}
+
+// gate taps (docs/loop.md §taps): {stage: CUDA uint8 [instances][n][bytes a row]} of the last step
+py::dict taps() {
+  py::dict d;
+  if (!E->ntaps()) return d;
+  CUDA_CHECK(cudaStreamSynchronize(E->stream()));
+  const int n = E->ntaps();
+  const auto& st = E->tap_list();
+  for (size_t i = 0; i < st.size(); i++) {
+    auto t = torch::empty({st[i].inst, n, st[i].width}, torch::dtype(torch::kUInt8).device(torch::kCUDA));
+    CUDA_CHECK(cudaMemcpy(t.data_ptr(), E->tap(int(i)), t.numel(), cudaMemcpyDeviceToDevice));
+    d[py::str(st[i].name)] = t;
+  }
+  return d;
 }
 
 void close_engine() {
@@ -363,6 +389,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("history", [](int s) { return E->history(s); });
   m.def("set_history", [](int s, long n) { E->set_history(s, n); }, nogil());
   m.def("table", [] { return E->table(); });
+  m.def("set_taps", [](const std::vector<int>& rows) { E->set_taps(rows); }, py::call_guard<py::gil_scoped_release>());
+  m.def("taps", &taps);
   m.def("patch", [](const std::string& name, bool on) { patch::set(name, on); });
   m.def("patch_on", [](const std::string& name) { return patch::on(name); });
   m.def("sync", [] { CUDA_CHECK(cudaStreamSynchronize(E->stream())); }, nogil());

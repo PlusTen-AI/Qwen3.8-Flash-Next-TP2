@@ -119,6 +119,7 @@ __device__ void tail(const Args& a) {
       float s = 0.f;
 #pragma unroll
       for (int q = 0; q < 3; q++) s += reinterpret_cast<const float*>(&nx[q][i >> 2])[i & 3];
+      if (a.rdelta) s = bf16r(s) + a.rdelta[size_t(tok) * kExperts + lane + 32 * i];  // loop layers (k_route's)
       const bf16 lg = __float2bfloat16_rn(s);
       a.logits[size_t(tok) * kExperts + lane + 32 * i] = lg;
       p[i] = __bfloat162float(lg);

@@ -67,6 +67,7 @@ struct LArgs {
   int* topk_out;
   float* topw_out;
   bf16 *dbg_routed, *dbg_shared;
+  const float* rdelta = nullptr;  // loop layers (moe_forward_loop): fp32 [M][512] added to the bf16 logits, or null
 };
 
 // ---- device helpers --------------------------------------------------------------------------------------------------
@@ -186,7 +187,7 @@ __global__ void __launch_bounds__(128, 2) k_router(LArgs a) {
             if (t < nrow) {
               const size_t o = size_t(t0 + t) * kExperts + 16 * (8 * by + 2 * warp + m) + r + 8 * (x >> 1);
               const float tot = (pe == 0 ? 0.f : __ldcg(stash + o)) + prt[m][j][x];
-              if (pe == 2) a.w.logits[o] = __float2bfloat16_rn(tot);
+              if (pe == 2) a.w.logits[o] = __float2bfloat16_rn(a.rdelta ? bf16r(tot) + a.rdelta[o] : tot);
               else __stcg(stash + o, tot);
             }
             prt[m][j][x] = 0.f;
@@ -845,9 +846,11 @@ int max_tiles(int M) { return (kTopK * M + (LBT - 1) * std::min(kExperts, kTopK 
 
 // stage = -1: whole call; else only launches [0, stage] (tests: per-kernel timing)
 void moe_large(const MoeW* m, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, const MoeDbg& dbg,
-               cudaStream_t s, cudaEvent_t* ev = nullptr) {
-  const LArgs a{v, out, M, m->ex, m->gs, m->rt, m->sw13, m->ss13, m->sw2, m->ss2, m->sg, g_lw, topk_out, topw_out,
-                dbg.routed, dbg.shared};
+               cudaStream_t s, cudaEvent_t* ev = nullptr, const MoeLoopX& lx = {}) {
+  LArgs a{v, out, M, m->ex, m->gs, m->rt, m->sw13, m->ss13, m->sw2, m->ss2, m->sg, g_lw, topk_out, topw_out,
+          dbg.routed, dbg.shared};
+  if (lx.zero_shared) a.sw2 = g_zsw2, a.ss2 = g_zss2;  // loop layers: the shared term 0 (out = the routed sum)
+  a.rdelta = lx.rdelta;
   const int nb = cdiv(M, 64), mt = max_tiles(M);
   int k = 0;
   auto mark = [&] {

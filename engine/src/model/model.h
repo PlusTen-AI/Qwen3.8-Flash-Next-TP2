@@ -45,7 +45,13 @@ struct EngineCfg {
   double yarn_factor = 1.5625;
   int yarn_ramp = 262144;
   bool kv_pool = false;  // P125: the caches come from a pool sized by kv_pool_init (else ctx positions a slot)
+  // the loop adapter (docs/loop.md; the server's cfg.extra loop_adapter / loop_passes): its .safetensors ("" = off) and
+  // the passes over layers 16 … 31 (1 = off: the adapter is not read)
+  std::string loop_adapter;
+  int loop_passes = 1;
 };
+struct LoopW;
+struct LoopLora;
 
 class Engine {
  public:
@@ -117,10 +123,58 @@ class Engine {
   const EngineCfg& cfg() const { return c_; }
   std::string table() const { return prog_.table(); }
 
+  // the loop adapter's facts (init facts loop_*; docs/loop.md §memory): passes (1 = off), the extra positional bytes a
+  // token and fixed bytes a slot on this rank, what it holds besides (adapter, shared-expert copies, rows, workspaces)
+  struct LoopFacts {
+    int passes = 1;
+    long long token_bytes = 0, slot_bytes = 0, ckpt_bytes = 0;
+    double gib = 0;
+  };
+  LoopFacts loop_facts() const;
+  // Gate taps (docs/loop.md §taps; loop-ref's gate): step-local rows whose stages are kept after each step — device
+  // copies [instances][n][bytes a row] (uint8) per stage of tap_list() (name, instances, bytes a row); {} = off. Taps
+  // run the eager plan (no graphs, no lanes) and need M ≤ 8192; nothing is read or copied while off.
+  void set_taps(const std::vector<int>& rows);
+  int ntaps() const { return int(taps_.size()); }
+  struct TapStage {
+    std::string name;
+    int inst, width;
+  };
+  const std::vector<TapStage>& tap_list() const { return tapst_; }
+  const void* tap(int i) const { return tapbuf_.at(i); }
+
   struct Layer;
   struct Mtp;
 
  private:
+  // layer instances in execution order (core/program's layers): without the loop the 48 layers; with it L0 … L31 (pass
+  // 0), L16 … L31 of each extra pass, L32 … L47 — base layer, pass, GDN / QSA cache index, LoRA set (null: none)
+  struct VL {
+    int base, pass, gi, qi;
+    const LoopLora* lw;
+  };
+  std::vector<VL> vl_;
+  int nG_ = 0, nQ_ = 0;   // GDN state / QSA cache layers of the kinds (the extra passes' after the base ones)
+  LoopW* lw_ = nullptr;   // the loop adapter (null: off)
+  // loop rows: anchor, the previous pass's exit S [max_rows][10240] bf16, their mean squares [max_rows][8] (A | S);
+  // per-call workspaces (≤ kCall rows): entry / mixer split partials and ranks, LoRA ranks (≤ 64 / 16), router deltas,
+  // shared expert g ‖ u, h, down
+  bf16 *lA_ = nullptr, *lS_ = nullptr;
+  float *lms_ = nullptr, *lpart_ = nullptr, *lmid_ = nullptr, *lrd_ = nullptr;
+  bf16 *lrm_ = nullptr, *lrm2_ = nullptr, *lgu_ = nullptr, *lh_ = nullptr, *ldn_ = nullptr;
+  size_t loop_bytes_ = 0;  // device bytes the loop holds besides its caches
+  // taps
+  std::vector<int> taps_;
+  int* d_taps_ = nullptr;
+  std::vector<TapStage> tapst_;
+  std::vector<void*> tapbuf_;
+  // tap scratch: the tap rows' pending output and injections, LoRA ranks; a full call's MoE output and logits (×2)
+  bf16 *tmp_bo_ = nullptr, *tmp_inj_ = nullptr, *tmp_mid_ = nullptr, *tmp_out_ = nullptr, *tmp_lg_ = nullptr;
+  int tap_idx(const char* name) const;
+  void keep(int stage, int inst, const void* src, long ld_bytes, cudaStream_t s, long col_bytes = 0);
+  void tap_prev_out(int inst, cudaStream_t s);
+  void lora_taps(const char* site, int j, const bf16* y0, long ldy, int w, const bf16* mid, int R, int moff,
+                 const bf16* B, bool before, cudaStream_t s);
   EngineCfg c_;
   std::unique_ptr<Weights> w_;
   std::unique_ptr<Comm> comm_;

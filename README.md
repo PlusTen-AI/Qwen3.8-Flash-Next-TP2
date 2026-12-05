@@ -45,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.5.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.1** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
@@ -311,8 +311,53 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
 | `vision.max_concurrent` | `1` | Requests whose media are encoded at the same time; the others wait their turn |
 | `vision.max_items` / `max_media_tokens` / `max_item_mb` | `32` / `65536` / `64` | Per request: images + videos, their placeholder tokens, one file's size |
 | `vision.cache_mb` | `256` | Embeddings of recent files: a picture sent again (every turn resends it) skips the tower |
+| `loop.adapter` | empty (off) | The loop adapter's `.safetensors`, relative to the checkpoint folder (see [Loop adapter](#loop-adapter-option)); empty = the official model |
+| `loop.passes` | `2` | How many times the loop adapter runs layers 16 … 31 (1 … 8) |
 | `patches.kv_pool` (was `server.kv_pool`) | `true` | All requests' caches in one pool taken at start; false = `context` tokens a slot up front |
 | `[patches]` | `patches.def` | Engine patches by name, `true` / `false` (also `Q38_PATCHES="+name,-name"`) |
+
+## Loop adapter (option)
+
+An optional community fine-tune of this checkpoint, **off by default**:
+[`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next)
+(commit `a54edcd`), a 281 MB adapter (`ckpt_final.safetensors` + `ckpt_final.json`). It runs the middle layers 16 … 31
+twice (`loop.passes`, 1 … 8) with LoRA and per-pass deltas and a gated workspace between the passes, and adds LoRA to
+layers 32 … 39.
+
+- **Off** (`loop.adapter = ""`): the official model, bit for bit; the adapter is never read.
+- **On**: every request of this server goes through it. There is no second model name and no per-request switch
+  (`/v1/models` is unchanged). The answers are then the fine-tune's, **not the official model's output**.
+- **Numbers**: none of ours yet. The adapter's card says (its own runs, greedy): 85.12% at 2 passes against 79.46% for
+  the stock model on its pooled 336 problems, 35.8% fewer thinking tokens on its 120 thinking problems, and 93.90%
+  against 95.12% on HumanEval+ without thinking.
+- **Memory**: each pass past the first keeps its own caches for the looped layers, so a token takes more KV and the
+  pool holds fewer tokens; the start line says how much on each node.
+
+To turn it on, put both files in the checkpoint folder's `loop/` (`<weights>` = `paths.weights`), on the node with the
+weight files — with `cluster.weights_on = "both"` (the default) on both machines, with `"head"` / `"worker"` on that
+one only (the other rank gets the adapter's bytes while loading, as it gets its half of the checkpoint) — then set
+the path:
+
+```sh
+hf download sliderforthewin/Looped-Qwen3.8-Flash-Next ckpt_final.safetensors ckpt_final.json \
+  --revision a54edcdd16e8336bb41bb128c9a1451f8b56bc1b --local-dir <weights>/loop
+sha256sum <weights>/loop/ckpt_final.safetensors   # 43d88b48fac6721978301cb424fdf7fffc5617653df03fd211b2a4fa467aca81
+rsync -a <weights>/loop <worker>:<weights>/       # weights_on "both" only: the worker's copy
+```
+
+```toml
+# serve.local.toml
+[loop]
+adapter = "loop/ckpt_final.safetensors"   # relative to the checkpoint folder (or a full path in it); .json beside it
+```
+
+`./start.sh restart` then prints `[loop] on · loop/ckpt_final.safetensors
+(/models/<checkpoint>/loop/ckpt_final.safetensors) · sha256 43d88b48fac6 (sliderforthewin/Looped-Qwen3.8-Flash-Next @
+a54edcd) · layers 16 … 31 × 2 passes · …`. The
+containers see only the checkpoint folder (read-only) beside `paths.work`, so the files must be inside it. Each rank
+with the weight files checks its copy at every start (the path, the `.json`, the file's sha256 against the one the
+`.json` names) and stops with the reason; a rank without them (`weights_on`) checks nothing and reads the bytes from
+the other. `./start.sh check` does not look at it. Back to the official model: `adapter = ""` and restart.
 
 ## API
 

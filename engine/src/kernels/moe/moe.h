@@ -26,6 +26,14 @@ MoeW* moe_upload(const Weights& W, const std::string& mlp_prefix, bool mtp);
 // allocation per call, and bitwise equal row by row (a row's result does not depend on M or on the other rows).
 void moe_forward(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, cudaStream_t s);
 void moe_free(MoeW* w);
+// The loop adapter's layers (docs/loop.md): the same call with rdelta (fp32 [M][512], or null) added to the router's
+// bf16 logits before softmax / top-10 — logit = bf16(bf16(Σ) + rdelta), every path (k_route, P2606's k_route22, the
+// large path's k_router) — and, zero_shared, the shared term off (its down block read from zeros: out = bf16(Σ_e y_e),
+// this rank's routed partial; the caller adds its own shared expert). logits (optional): a copy of the logits used,
+// bf16 [M][512] (gate taps). moe_loop_ready() first (once, at load: the zero block, 0.8 MB).
+void moe_loop_ready();
+void moe_forward_loop(const MoeW* w, const bf16* v, bf16* out, int M, const float* rdelta, bool zero_shared,
+                      bf16* logits, cudaStream_t s);
 
 // Tests only. Optional device outputs of the same call: router logits [M,512], routed sum / shared expert part
 // [M,2560] (out = bf16(routed + shared)), shared-expert h [M,320] in B-fragment order (moe_frag_off), distinct experts.
