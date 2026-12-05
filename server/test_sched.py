@@ -108,7 +108,7 @@ class Client:
     def wait(self, s=WAIT_S):
         t0 = time.time()
         while not self.ev.wait(0.02):
-            if self.th is not None and not self.th.is_alive():
+            if self.th is not None and not self.th.is_alive() and not self.ev.is_set():
                 raise AssertionError(f"request #{self.r.id}: the scheduler thread died (traceback above)")
             if time.time() - t0 > s:
                 raise AssertionError(f"request #{self.r.id} not finished after {s:.0f} s (state {self.r.state}, "
