@@ -23,7 +23,10 @@
 #include <cstring>
 
 #include "core/stage.h"
+#include "kernels/loop/loop.h"
+#include "kernels/misc/misc.h"
 #include "kernels/misc/p380_pdl.cuh"
+#include "model/loop.h"
 #include "model/patches.h"
 
 namespace q38 {
@@ -107,6 +110,16 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     L_.push_back(std::move(l));
   }
   qsa_reserve(std::min(c_.max_rows, kCall));  // QSA workspace (one per process) before any graph capture
+  // the loop adapter (docs/loop.md): read only when on — adapter set and ≥ 2 passes
+  const bool loop = !c_.loop_adapter.empty() && c_.loop_passes >= 2;
+  const int T = loop ? c_.loop_passes : 1;
+  if (!c_.loop_adapter.empty() && !loop)
+    qlog::info("loop", "passes %d: the official model (the adapter is not read)", c_.loop_passes);
+  if (loop) {
+    lw_ = loop_load(c_.loop_adapter, T, c_.rank, W, *comm_, s_);  // (where the checkpoint is: cluster.weights_on)
+    moe_loop_ready();
+    loop_bytes_ = lw_->arena_bytes + lw_->lin_bytes;
+  }
   final_ = hc_upload(W, kP + "hyper_connection_mixer", false);
   ple_ = ple_upload(W, c_.rank);
   lm_ = lin_upload(W, {"lm_head.weight"}, kPack12Both);  // + P013 12-bit copy (decode passes, patch lin_pack12; same bits)
@@ -114,12 +127,14 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   // ---- caches: QSA rows per position (layer 12: the drafter's), the GDN state + verify records, the PLE window
   if (c_.kv_pool && patch::on(patch::kv_pool)) pool_ = std::make_unique<KvPool>(1);
   cache_ = std::make_unique<Caches>(c_.slots, c_.ctx, kSlack, pool_.get(), c_.rank);
-  const int nq = kQsaLayers + (c_.mtp ? 1 : 0);
+  // QSA rows: 12 base layers, the MTP's (12), each extra pass's 4 core QSA layers after; GDN: 36, then 12 a pass
+  const int nq = kQsaLayers + (c_.mtp ? 1 : 0) + 4 * (T - 1);
+  nQ_ = nq, nG_ = kGdnLayers + 12 * (T - 1);
   k_kv_ = cache_->pos_kind("qsa.kv", 1024, nq);         // K(256) ‖ V(256) of this rank's kv head
   k_ikr_ = cache_->pos_kind("qsa.ik", 256, nq);         // raw indexer keys
   k_ikc_ = cache_->pos_kind("qsa.ikc", 256, nq, 4);     // compressed indexer keys, one per 4 positions
   // GDN records: two parities of kGdnRecRows rows (gdn_rec_at carves one parity's arrays from its first row)
-  k_gdn_ = cache_->state_kind("gdn", kGdnSB + kGdnConvB, kGdnLayers, 0, gdn_rec_bytes() / kGdnRecRows, 2 * kGdnRecRows);
+  k_gdn_ = cache_->state_kind("gdn", kGdnSB + kGdnConvB, nG_, 0, gdn_rec_bytes() / kGdnRecRows, 2 * kGdnRecRows);
   // PLE window; records: the window before a verify (rows 0 … 8) and the verify's conv inputs (rows 9 …)
   k_ple_ = cache_->state_kind("ple", kPleWin * kPleRow, 1, 0, kPleRow, kPleWin + kGdnRecRows);
   if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room — the same on both ranks
@@ -142,9 +157,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
         q.ik_comp = reinterpret_cast<bf16*>(cache_->pos(k_ikc_, l).at(s, 0));
         q.cap = c_.ctx;
       }
-    std::vector<GdnState> st(size_t(kGdnLayers) * S);
-    std::vector<GdnRec> rc(size_t(kGdnLayers) * S * 2);
-    for (int l = 0; l < kGdnLayers; l++) {
+    std::vector<GdnState> st(size_t(nG_) * S);
+    std::vector<GdnRec> rc(size_t(nG_) * S * 2);
+    for (int l = 0; l < nG_; l++) {
       const StateView v = cache_->state(k_gdn_, l);
       const RecView r = cache_->rec(k_gdn_, l);
       for (int s = 0; s < S; s++) {
@@ -161,6 +176,20 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   }
   hist_.resize(c_.slots);
   mr_.resize(c_.slots), mrows_.resize(c_.slots), mdelta_.assign(c_.slots, 0), memb_.assign(c_.slots, nullptr);
+  // the layer instances (core/program's layers): the 48 layers; with the loop L0 … L31, each extra pass's L16 … L31 (its
+  // own GDN / QSA cache layers and LoRA), L32 … L47 (LoRA on 32 … 39)
+  for (int i = 0; i < (loop ? 32 : kLayers); i++) vl_.push_back(VL{i, 0, L_[i]->gi, L_[i]->qi, nullptr});
+  if (loop) {
+    const int q0 = kQsaLayers + (c_.mtp ? 1 : 0);
+    if (L_[16]->qsa || L_[32]->qsa || L_[16]->gi != 12 || L_[19]->qi != 4) qlog::fail("loop", "layer layout");
+    for (int p = 1; p < T; p++)
+      for (int lid = 16; lid < 32; lid++) {
+        const Layer& l = *L_[lid];
+        vl_.push_back(VL{lid, p, l.qsa ? -1 : kGdnLayers + 12 * (p - 1) + l.gi - 12, l.qsa ? q0 + 4 * (p - 1) + l.qi - 4 : -1,
+                         &lw_->core[size_t(p - 1) * 16 + lid - 16]});
+      }
+    for (int i = 32; i < kLayers; i++) vl_.push_back(VL{i, 0, L_[i]->gi, L_[i]->qi, i < 40 ? &lw_->coda[i - 32] : nullptr});
+  }
 
   // ---- activations [max_rows, …] and the step's inputs
   const size_t R = c_.max_rows, LR = c_.logit_rows, S = c_.slots, D = std::min<size_t>(kGraphRows, R);
@@ -172,7 +201,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   lg_half_ = dalloc<float>(LR * kVocabHalf * 2);  // [2][R][124160] after the gather
   lg_ = dalloc<float>(LR * kVocab);
   cand_send_ = dalloc<SparseCand>(LR * kSparseRec), cand_recv_ = dalloc<SparseCand>(2 * LR * kSparseRec);
-  si_.init({D * 4, D * 4, D * 8, (S + 1) * 4, D * 24, S * 4, S * sizeof(void*), size_t(kLayers) * 3 * S * sizeof(void*),
+  si_.init({D * 4, D * 4, D * 8, (S + 1) * 4, D * 24, S * 4, S * sizeof(void*), vl_.size() * 3 * S * sizeof(void*),
             R * 4, R * 4, R * 8, R * 24, R * 4, R * sizeof(void*), 16 * 4});
   d_npend_ = reinterpret_cast<int*>(si_.at(5));
   d_pc_ = reinterpret_cast<bf16**>(si_.at(6));
@@ -181,8 +210,17 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   d_mrow_ = reinterpret_cast<int*>(si_.at(12));
   d_msrc_ = reinterpret_cast<const bf16**>(si_.at(13));
   d_lseq_ = reinterpret_cast<int*>(si_.at(14));
-  d_fst_ = dalloc<GdnState*>(size_t(kGdnLayers) * S), d_frec_ = dalloc<GdnRec*>(size_t(kGdnLayers) * S);
+  d_fst_ = dalloc<GdnState*>(size_t(nG_) * S), d_frec_ = dalloc<GdnRec*>(size_t(nG_) * S);
   d_fn_ = dalloc<int>(S);
+  if (loop) {  // the loop's rows and per-call workspaces
+    const size_t C = std::min<size_t>(R, kCall);
+    lA_ = dalloc<bf16>(R * kX), lS_ = dalloc<bf16>(R * kX), lms_ = dalloc<float>(R * 8);
+    lpart_ = dalloc<float>(size_t(kLoopChunks) * kLoopMaxRows * kLoopR), lmid_ = dalloc<float>(C * kLoopR);
+    lrm_ = dalloc<bf16>(C * 64), lrm2_ = dalloc<bf16>(C * kLoraR), lrd_ = dalloc<float>(C * kExperts);
+    lgu_ = dalloc<bf16>(C * 640), lh_ = dalloc<bf16>(C * 320), ldn_ = dalloc<bf16>(C * kHidden);
+    loop_bytes_ += 2 * R * kX * 2 + R * 8 * 4 + size_t(kLoopChunks) * kLoopMaxRows * kLoopR * 4 +
+                   C * (kLoopR * 4 + 64 * 2 + kLoraR * 2 + kExperts * 4 + 640 * 2 + 320 * 2 + kHidden * 2);
+  }
   if (c_.mtp) mtp_upload();
   build_program();
   prog_.init(pc_.get(), s_, {});
@@ -195,10 +233,16 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   qlog::ok("engine", "rank%d · weights and state loaded%s · %d slots × %dK · %.0f s · GPU free %.1f GiB · patches %s",
            c_.rank, c_.mtp ? " (with MTP head)" : "", c_.slots, c_.ctx / 1024, sec, fr / 1073741824.0,
            patch::active().c_str());
+  if (lw_) {
+    const LoopFacts f = loop_facts();
+    qlog::ok("loop", "rank%d · %s · %d layer instances · +%lld B a token, +%.1f MiB a slot · %.2f GiB held", c_.rank,
+             lw_->note.c_str(), int(vl_.size()), f.token_bytes, f.slot_bytes / 1048576.0, f.gib);
+  }
 }
 
 Engine::~Engine() {
   cudaDeviceSynchronize();
+  loop_free(lw_);
   graphs_.clear();
   if (mtp_) mtp_->graphs.clear(), mtp_->si.destroy();
   prog_.destroy();
@@ -237,6 +281,20 @@ void Engine::build_program() {
   auto at = [](bf16* b, int r, int w) { return b + size_t(r) * w; };
   auto ptr = [this](int L, int j) { return d_ptr_ + (size_t(L) * 3 + j) * c_.slots; };
   auto ar = [](POp& o, int b) { o.coll.kind = PColl::kAllReduce, o.coll.buf = b; };
+  // a kind's first op: with taps on, first the output of the instance before (its pending MLP output combined in)
+  auto first = [this](POp o) {
+    auto r = o.run;
+    o.run = [this, r](const PCtx& c) {
+      if (!taps_.empty()) tap_prev_out(c.layer - 1, c.s);
+      r(c);
+    };
+    return o;
+  };
+  // the loop's LoRA'd instance index (taps): pass p's core layers, then the coda's 32 … 39
+  auto jl = [this](int v) {
+    const VL& x = vl_[v];
+    return x.pass >= 1 ? (x.pass - 1) * 16 + x.base - 16 : 16 * (lw_->T - 1) + x.base - 32;
+  };
 
   // pre: the embedding (vocab half: a partial; media rows on rank 0) → all-reduce → the 4 streams
   POp embed = op("embed", {}, {bP}, Rows::kWhole);
@@ -270,31 +328,50 @@ void Engine::build_program() {
       ple_apply(ple_, at(X_, v.r0, kX), at(E_, v.r0, kHidden), d_pc_, v.seq, v.B, v.n, c.s);
     });
   };
-  // the attention side's mixer: the pending block output (none before layer 0, folded by ple.hc at layer 1)
+  // the attention side's mixer: the pending block output (none before layer 0, folded by ple.hc at layer 1, and none
+  // after the loop's materialising ops)
   auto attn_hc = [&](bool pend) {
     POp o = op("attn.hc", pend ? std::vector<int>{bX, bBO, bIM} : std::vector<int>{bX},
                pend ? std::vector<int>{bX, bU, bIA} : std::vector<int>{bU, bIA}, Rows::kRep);
     o.run = [=](const PCtx& c) {
-      const Layer& l = *L_[c.layer];
+      const Layer& l = *L_[vl_[c.layer].base];
       calls(c, [&](const View& v) {
         hc_combine_mix(l.ahc, at(X_, v.r0, kX), pend ? at(bo_, v.r0, kHidden) : nullptr,
                        pend ? at(inj_m_, v.r0, 4) : nullptr, at(u_, v.r0, kHidden), at(inj_a_, v.r0, 4), v.n, c.s);
       });
+      if (!taps_.empty()) keep(tap_idx("x_in"), c.layer, X_, kX * 2, c.s);
     };
     return o;
   };
   POp gdn_proj = op("gdn.proj", {bU}, {bT0, bT1}, Rows::kHeads);
   gdn_proj.run = [=](const PCtx& c) {
-    const Layer& l = *L_[c.layer];
+    const Layer& l = *L_[vl_[c.layer].base];
+    const LoopLora* lr = vl_[c.layer].lw;
     calls(c, [&](const View& v) {
       lin_forward(l.gdn.qkvz, at(u_, v.r0, kHidden), at(t0_, v.r0, 8192), v.n, c.s);
       lin_forward(l.gdn.ba, at(u_, v.r0, kHidden), at(t1_, v.r0, 48), v.n, c.s);
+      if (!lr) return;
+      bf16 *t0 = at(t0_, v.r0, 8192), *t1 = at(t1_, v.r0, 48);
+      lora_down(at(u_, v.r0, kHidden), kHidden, kHidden, lr->a_attn, 64, lrm_, v.n, c.s);
+      const LoraUp up[4] = {{lr->b_qkv, 5120, 0, t0, 8192, nullptr}, {lr->b_z, 3072, 16, t0 + 5120, 8192, nullptr},
+                            {lr->b_b, 24, 32, t1, 48, nullptr}, {lr->b_a, 24, 48, t1 + 24, 48, nullptr}};
+      const bool tp = !taps_.empty();
+      if (tp) {
+        keep(tap_idx("lx_attn"), jl(c.layer), u_, H2, c.s);
+        const char* nm[4] = {"qkv", "z", "b", "a"};
+        for (int i = 0; i < 4; i++) lora_taps(nm[i], jl(c.layer), up[i].y, up[i].ldy * 2, up[i].N, lrm_, 64, up[i].moff, up[i].B, true, c.s);
+      }
+      lora_up(lrm_, 64, up, 4, v.n, c.s);
+      if (tp) {
+        const char* nm[4] = {"qkv", "z", "b", "a"};
+        for (int i = 0; i < 4; i++) lora_taps(nm[i], jl(c.layer), up[i].y, up[i].ldy * 2, up[i].N, lrm_, 64, up[i].moff, up[i].B, false, c.s);
+      }
     });
   };
   POp gdn_core_op = op("gdn.core", {bT0, bT1, bGDN}, {bT2, bGDN}, Rows::kHeads);
   gdn_core_op.causal = true;
   gdn_core_op.run = [=](const PCtx& c) {
-    const Layer& l = *L_[c.layer];
+    const Layer& l = *L_[vl_[c.layer].base];
     auto st = reinterpret_cast<GdnState* const*>(ptr(c.layer, 0));
     auto rc = reinterpret_cast<GdnRec* const*>(ptr(c.layer, 1));
     auto pd = reinterpret_cast<GdnRec* const*>(ptr(c.layer, 2));
@@ -306,23 +383,60 @@ void Engine::build_program() {
       else gdn_core(l.gdn, q, ba, core, st, v.seq, v.B, v.n, c.s);
     });
   };
+  // the attention's output projection (+ the loop's row-split LoRA: this rank's share into its partial before the
+  // all-reduce — Σ_r (x_r A_rᵀ) Bᵀ = (x Aᵀ) Bᵀ, docs/loop.md)
+  auto out_lora = [=](const PCtx& c, const View& v, const LoopLora* lr) {
+    bf16* part = at(part_, v.r0, kHidden);
+    lora_down(at(t2_, v.r0, 3072), 3072, 3072, lr->a_o, kLoraR, lrm2_, v.n, c.s);
+    const LoraUp up{lr->b_o, kHidden, 0, part, kHidden, nullptr};
+    const bool tp = !taps_.empty();
+    const char* nm = lr->qsa ? "o" : "out";
+    if (tp) {
+      keep(tap_idx("lx_o"), jl(c.layer), t2_, 3072 * 2, c.s);
+      lora_taps(nm, jl(c.layer), part, H2, kHidden, lrm2_, kLoraR, 0, lr->b_o, true, c.s);
+    }
+    lora_up(lrm2_, kLoraR, &up, 1, v.n, c.s);
+    if (tp) lora_taps(nm, jl(c.layer), part, H2, kHidden, lrm2_, kLoraR, 0, lr->b_o, false, c.s);
+  };
   POp gdn_out = op("gdn.out", {bT2}, {bP}, Rows::kCols);
   gdn_out.run = [=](const PCtx& c) {
-    const Layer& l = *L_[c.layer];
-    calls(c, [&](const View& v) { lin_forward(l.gdn.out, at(t2_, v.r0, 3072), at(part_, v.r0, kHidden), v.n, c.s); });
+    const Layer& l = *L_[vl_[c.layer].base];
+    const LoopLora* lr = vl_[c.layer].lw;
+    calls(c, [&](const View& v) {
+      lin_forward(l.gdn.out, at(t2_, v.r0, 3072), at(part_, v.r0, kHidden), v.n, c.s);
+      if (lr) out_lora(c, v, lr);
+    });
   };
   ar(gdn_out, bP);
   POp qsa_proj = op("qsa.proj", {bU}, {bT0}, Rows::kHeads);
   qsa_proj.run = [=](const PCtx& c) {
-    const Layer& l = *L_[c.layer];
-    calls(c, [&](const View& v) { lin_forward(l.q.qkv, at(u_, v.r0, kHidden), at(t0_, v.r0, l.q.qkv.n), v.n, c.s); });
+    const Layer& l = *L_[vl_[c.layer].base];
+    const LoopLora* lr = vl_[c.layer].lw;
+    calls(c, [&](const View& v) {
+      const int N = l.q.qkv.n;
+      lin_forward(l.q.qkv, at(u_, v.r0, kHidden), at(t0_, v.r0, N), v.n, c.s);
+      if (!lr) return;
+      bf16* t0 = at(t0_, v.r0, N);
+      lora_down(at(u_, v.r0, kHidden), kHidden, kHidden, lr->a_attn, 48, lrm_, v.n, c.s);
+      const LoraUp up[3] = {{lr->b_q, 6144, 0, t0, N, nullptr}, {lr->b_k, 256, 16, t0 + 6144, N, nullptr},
+                            {lr->b_v, 256, 32, t0 + 6400, N, nullptr}};
+      const bool tp = !taps_.empty();
+      const char* nm[3] = {"q", "k", "v"};
+      if (tp) {
+        keep(tap_idx("lx_attn"), jl(c.layer), u_, H2, c.s);
+        for (int i = 0; i < 3; i++) lora_taps(nm[i], jl(c.layer), up[i].y, long(N) * 2, up[i].N, lrm_, 48, up[i].moff, up[i].B, true, c.s);
+      }
+      lora_up(lrm_, 48, up, 3, v.n, c.s);
+      if (tp)
+        for (int i = 0; i < 3; i++) lora_taps(nm[i], jl(c.layer), up[i].y, long(N) * 2, up[i].N, lrm_, 48, up[i].moff, up[i].B, false, c.s);
+    });
   };
   // P2120: prefill calls of ≥ 1,024 rows reaching position 65,536 split the selection between the ranks (its exchange
   // a collective inside the call: both ranks run the same plan)
   POp qsa_core_op = op("qsa.core", {bT0, bQSA}, {bT2, bQSA}, Rows::kHeads);
   qsa_core_op.causal = true;
   qsa_core_op.run = [=](const PCtx& c) {
-    const Layer& l = *L_[c.layer];
+    const Layer& l = *L_[vl_[c.layer].base];
     auto qp = reinterpret_cast<QsaCache* const*>(ptr(c.layer, 0));
     const bool p24 = patch::on(patch::qsa_split_select) && comm_->rdma() && patch::on(patch::rdma_ar);
     calls(c, [&](const View& v) {
@@ -340,36 +454,137 @@ void Engine::build_program() {
   };
   POp qsa_o = op("qsa.o", {bT2}, {bP}, Rows::kCols);
   qsa_o.run = [=](const PCtx& c) {
-    const Layer& l = *L_[c.layer];
-    calls(c, [&](const View& v) { lin_forward(l.q.o, at(t2_, v.r0, 3072), at(part_, v.r0, kHidden), v.n, c.s); });
+    const Layer& l = *L_[vl_[c.layer].base];
+    const LoopLora* lr = vl_[c.layer].lw;
+    calls(c, [&](const View& v) {
+      lin_forward(l.q.o, at(t2_, v.r0, 3072), at(part_, v.r0, kHidden), v.n, c.s);
+      if (lr) out_lora(c, v, lr);
+    });
   };
   ar(qsa_o, bP);
   POp mlp_hc = op("mlp.hc", {bX, bP, bIA}, {bX, bV, bIM}, Rows::kRep);
   mlp_hc.run = [=](const PCtx& c) {
-    const Layer& l = *L_[c.layer];
+    const Layer& l = *L_[vl_[c.layer].base];
     calls(c, [&](const View& v) {
       hc_combine_mix(l.mhc, at(X_, v.r0, kX), at(part_, v.r0, kHidden), at(inj_a_, v.r0, 4), at(v_, v.r0, kHidden),
                      at(inj_m_, v.r0, 4), v.n, c.s);
     });
   };
-  // the experts read their weights once a chunk: one call over the step's rows up to kCall, lane by lane above
+  // the experts read their weights once a chunk: one call over the step's rows up to kCall, lane by lane above. The
+  // loop's instances (docs/loop.md): router LoRA → the logits' delta in the fused kernel, its shared term off, the
+  // shared expert with its LoRA here (this rank's partial, like the fused kernel's), added to the routed partial.
   POp moe = op("moe", {bV}, {bBO}, Rows::kWhole);
   moe.whole_rows = kCall;
   moe.run = [=](const PCtx& c) {
-    const Layer& l = *L_[c.layer];
+    const Layer& l = *L_[vl_[c.layer].base];
+    const LoopLora* lr = vl_[c.layer].lw;
     calls(c, [&](const View& v) {
-      moe_forward(l.moe, at(v_, v.r0, kHidden), at(bo_, v.r0, kHidden), v.n, nullptr, nullptr, c.s);
+      const bf16* vv = at(v_, v.r0, kHidden);
+      bf16* bo = at(bo_, v.r0, kHidden);
+      if (!lr) return moe_forward(l.moe, vv, bo, v.n, nullptr, nullptr, c.s);
+      const bool tp = !taps_.empty();
+      const int j = tp ? jl(c.layer) : 0;
+      lora_down(vv, kHidden, kHidden, lr->a_mlp, 48, lrm_, v.n, c.s);
+      const LoraUp ur{lr->b_r, kExperts, 0, nullptr, 0, lrd_};
+      lora_up(lrm_, 48, &ur, 1, v.n, c.s);
+      bf16* lg1 = tp ? tmp_lg_ + size_t(kCall) * kExperts : nullptr;
+      if (tp) {  // the router without its LoRA: the same call without the delta, into scratch
+        keep(tap_idx("lx_mlp"), j, v_, H2, c.s);
+        moe_forward_loop(l.moe, vv, tmp_out_, v.n, nullptr, true, tmp_lg_, c.s);
+        keep(tap_idx("lb_router"), j, tmp_lg_, kExperts * 2, c.s);
+        keep(tap_idx("ld_router"), j, lrd_, kExperts * 4, c.s);
+      }
+      moe_forward_loop(l.moe, vv, bo, v.n, lrd_, true, lg1, c.s);
+      if (tp) keep(tap_idx("ly_router"), j, lg1, kExperts * 2, c.s);
+      lin_forward(*lr->sh_gu, vv, lgu_, v.n, c.s);
+      const LoraUp ug[2] = {{lr->b_g, 320, 16, lgu_, 640, nullptr}, {lr->b_u, 320, 32, lgu_ + 320, 640, nullptr}};
+      const char* nm[2] = {"sh_gate", "sh_up"};
+      if (tp)
+        for (int i = 0; i < 2; i++) lora_taps(nm[i], j, ug[i].y, 640 * 2, 320, lrm_, 48, ug[i].moff, ug[i].B, true, c.s);
+      lora_up(lrm_, 48, ug, 2, v.n, c.s);
+      if (tp)
+        for (int i = 0; i < 2; i++) lora_taps(nm[i], j, ug[i].y, 640 * 2, 320, lrm_, 48, ug[i].moff, ug[i].B, false, c.s);
+      moe_silu_mul(lgu_, lh_, v.n, 320, c.s);
+      lin_forward(*lr->sh_dn, lh_, ldn_, v.n, c.s);
+      lora_down(lh_, 320, 320, lr->a_dn, kLoraR, lrm2_, v.n, c.s);
+      const LoraUp ud{lr->b_dn, kHidden, 0, ldn_, kHidden, nullptr};
+      if (tp) {
+        keep(tap_idx("lx_down"), j, lh_, 320 * 2, c.s);
+        lora_taps("sh_down", j, ldn_, H2, kHidden, lrm2_, kLoraR, 0, lr->b_dn, true, c.s);
+      }
+      lora_up(lrm2_, kLoraR, &ud, 1, v.n, c.s);
+      if (tp) lora_taps("sh_down", j, ldn_, H2, kHidden, lrm2_, kLoraR, 0, lr->b_dn, false, c.s);
+      loop_shared_combine(vv, lr->sg, ldn_, bo, v.n, c.s);
     });
   };
   ar(moe, bBO);
 
-  const int k0 = p.kind("gdn0", {attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
-  const int k1 = p.kind("gdn_ple", {ple_hc, ple_lookup_op, ple_apply_op, attn_hc(false), gdn_proj, gdn_core_op, gdn_out,
-                                    mlp_hc, moe});
-  const int kg = p.kind("gdn", {attn_hc(true), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
-  const int kq = p.kind("qsa", {attn_hc(true), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe});
-  std::vector<int> kinds(kLayers);
-  for (int i = 0; i < kLayers; i++) kinds[i] = is_qsa_layer(i) ? kq : i == 0 ? k0 : i == 1 ? k1 : kg;
+  std::vector<int> kinds;
+  if (!lw_) {
+    const int k0 = p.kind("gdn0", {attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
+    const int k1 = p.kind("gdn_ple", {first(ple_hc), ple_lookup_op, ple_apply_op, attn_hc(false), gdn_proj, gdn_core_op,
+                                      gdn_out, mlp_hc, moe});
+    const int kg = p.kind("gdn", {first(attn_hc(true)), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
+    const int kq = p.kind("qsa", {first(attn_hc(true)), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe});
+    for (int i = 0; i < kLayers; i++) kinds.push_back(is_qsa_layer(i) ? kq : i == 0 ? k0 : i == 1 ? k1 : kg);
+  } else {
+    // the loop (docs/loop.md): materialise (the pending MLP output combined into X), the anchor A and the passes' exit S
+    // with their mean squares, the workspace entry, the cross-pass mixer — replicated, on the reduced rows
+    const int bA = p.buf("loop.A", lA_, kX * 2), bS = p.buf("loop.S", lS_, kX * 2), bMS = p.buf("loop.ms", lms_, 32);
+    POp combine = op("loop.combine", {bX, bBO, bIM}, {bX}, Rows::kRep);
+    combine.run = [=](const PCtx& c) {
+      calls(c, [&](const View& v) { hc_combine(at(X_, v.r0, kX), at(bo_, v.r0, kHidden), at(inj_m_, v.r0, 4), v.n, c.s); });
+    };
+    auto keep_rows = [=](const char* name, bf16* dst, int col) {
+      POp o = op(name, {bX}, {col ? bS : bA, bMS}, Rows::kRep);
+      o.run = [=](const PCtx& c) {
+        calls(c, [&](const View& v) {
+          CUDA_CHECK(cudaMemcpyAsync(at(dst, v.r0, kX), at(X_, v.r0, kX), size_t(v.n) * kX * 2, cudaMemcpyDeviceToDevice, c.s));
+          loop_ms(at(dst, v.r0, kX), lms_ + size_t(v.r0) * 8 + col, 8, v.n, c.s);
+        });
+      };
+      return o;
+    };
+    POp anchor = keep_rows("loop.anchor", lA_, 0), exit_ = keep_rows("loop.exit", lS_, 4);
+    POp entry = op("loop.entry", {bA, bS, bMS}, {bX}, Rows::kRep);
+    entry.run = [=](const PCtx& c) {
+      const int pass = vl_[c.layer].pass;
+      calls(c, [&](const View& v) {
+        const float* ms = lms_ + size_t(v.r0) * 8;
+        loop_entry(lw_->entry[pass - 1], at(X_, v.r0, kX), at(lA_, v.r0, kX), at(lS_, v.r0, kX), ms, ms + 4, 8, lpart_,
+                   lmid_, v.n, c.s);
+      });
+      if (!taps_.empty()) keep(tap_idx("entry"), pass - 1, X_, kX * 2, c.s);
+    };
+    POp mix = op("loop.mix", {bX, bS, bMS}, {bX}, Rows::kRep);
+    mix.run = [=](const PCtx& c) {
+      const VL& x = vl_[c.layer];
+      calls(c, [&](const View& v) {
+        loop_mixer(lw_->mix[size_t(x.pass - 1) * 16 + x.base - 16], at(X_, v.r0, kX), at(lS_, v.r0, kX),
+                   lms_ + size_t(v.r0) * 8 + 4, 8, lpart_, lmid_, v.n, c.s);
+      });
+    };
+    const int k0 = p.kind("gdn0", {attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
+    const int k1 = p.kind("gdn_ple", {first(ple_hc), ple_lookup_op, ple_apply_op, attn_hc(false), gdn_proj, gdn_core_op,
+                                      gdn_out, mlp_hc, moe});
+    const int kg = p.kind("gdn", {first(attn_hc(true)), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
+    const int kq = p.kind("qsa", {first(attn_hc(true)), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe});
+    const int ka = p.kind("loop.anchor_gdn", {first(combine), anchor, attn_hc(false), gdn_proj, gdn_core_op, gdn_out,
+                                              mlp_hc, moe});
+    const int ke = p.kind("loop.entry_gdn", {first(combine), exit_, entry, mix, attn_hc(false), gdn_proj, gdn_core_op,
+                                             gdn_out, mlp_hc, moe});
+    const int klg = p.kind("loop.gdn", {first(combine), mix, attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
+    const int klq = p.kind("loop.qsa", {first(combine), mix, attn_hc(false), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe});
+    const int kc = p.kind("loop.coda_gdn", {first(combine), attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
+    for (int v = 0; v < int(vl_.size()); v++) {
+      const VL& x = vl_[v];
+      const bool q = is_qsa_layer(x.base);
+      if (x.pass >= 1) kinds.push_back(x.base == 16 ? ke : q ? klq : klg);
+      else if (x.base == 16) kinds.push_back(ka);
+      else if (x.base == 32) kinds.push_back(kc);
+      else kinds.push_back(q ? kq : x.base == 0 ? k0 : x.base == 1 ? k1 : kg);
+    }
+  }
   p.layers(kinds);
 
   // post: the final mixer (X materialised) and the head of the logit rows
@@ -382,7 +597,95 @@ void Engine::build_program() {
   };
   POp head = op("head", {bY}, {bHEAD}, Rows::kWhole);
   head.run = [=](const PCtx& c) { head_compute(lm_, y_, M_, B_, ss_, all_, sparse_, pen_, c.s); };
-  p.post({fin, head});
+  p.post({first(fin), head});
+}
+
+// ---- gate taps (docs/loop.md §taps) ---------------------------------------------------------------------------------
+void Engine::set_taps(const std::vector<int>& rows) {
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  for (void* q : tapbuf_) cudaFree(q);
+  for (void* q : {(void*)d_taps_, (void*)tmp_bo_, (void*)tmp_inj_, (void*)tmp_mid_, (void*)tmp_out_, (void*)tmp_lg_})
+    if (q) cudaFree(q);
+  tapbuf_.clear(), tapst_.clear();
+  d_taps_ = nullptr, tmp_bo_ = tmp_inj_ = tmp_mid_ = tmp_out_ = tmp_lg_ = nullptr;
+  taps_ = rows;
+  if (rows.empty()) return;
+  for (int r : rows)
+    if (r < 0 || r >= std::min(c_.max_rows, kCall)) qlog::fail("taps", "row %d (0 … %d)", r, std::min(c_.max_rows, kCall) - 1);
+  const int n = int(rows.size()), K = int(vl_.size());
+  tapst_ = {{"x_in", K, kX * 2}, {"x_out", K, kX * 2}};
+  if (lw_) {
+    const int J = 16 * (lw_->T - 1) + 8;
+    tapst_.push_back({"entry", lw_->T - 1, kX * 2});
+    for (auto [nm, w] : std::vector<std::pair<const char*, int>>{{"lx_attn", kHidden}, {"lx_o", 3072}, {"lx_mlp", kHidden},
+                                                                 {"lx_down", 320}})
+      tapst_.push_back({nm, J, w * 2});
+    const std::pair<const char*, int> sites[] = {{"qkv", 5120}, {"z", 3072}, {"b", 24}, {"a", 24}, {"out", kHidden},
+                                                 {"q", 6144},  {"k", 256},  {"v", 256}, {"o", kHidden}, {"router", kExperts},
+                                                 {"sh_gate", 320}, {"sh_up", 320}, {"sh_down", kHidden}};
+    for (const auto& [nm, w] : sites) {
+      tapst_.push_back({std::string("ld_") + nm, J, w * 4});
+      tapst_.push_back({std::string("lb_") + nm, J, w * 2});
+      tapst_.push_back({std::string("ly_") + nm, J, w * 2});
+    }
+  }
+  for (const auto& t : tapst_) tapbuf_.push_back(dalloc<uint8_t>(size_t(t.inst) * n * t.width));
+  d_taps_ = dalloc<int>(n);
+  CUDA_CHECK(cudaMemcpy(d_taps_, rows.data(), n * 4, cudaMemcpyHostToDevice));
+  tmp_bo_ = dalloc<bf16>(size_t(n) * kHidden), tmp_inj_ = dalloc<bf16>(size_t(n) * 4), tmp_mid_ = dalloc<bf16>(size_t(n) * 64);
+  if (lw_) tmp_out_ = dalloc<bf16>(size_t(kCall) * kHidden), tmp_lg_ = dalloc<bf16>(size_t(2) * kCall * kExperts);
+}
+
+int Engine::tap_idx(const char* name) const {
+  for (size_t i = 0; i < tapst_.size(); i++)
+    if (tapst_[i].name == name) return int(i);
+  qlog::fail("taps", "no stage %s", name);
+}
+
+// stage instance `inst` ← the tap rows of src (rows ld_bytes apart, from byte col_bytes of a row)
+void Engine::keep(int stage, int inst, const void* src, long ld_bytes, cudaStream_t s, long col_bytes) {
+  const TapStage& t = tapst_.at(stage);
+  if (inst < 0 || inst >= t.inst) qlog::fail("taps", "%s instance %d of %d", t.name.c_str(), inst, t.inst);
+  const int n = int(taps_.size());
+  for (int r : taps_)
+    if (r >= M_) qlog::fail("taps", "row %d of a %d-row step", r, M_);
+  gather_rows(static_cast<const uint8_t*>(src) + col_bytes, ld_bytes, d_taps_, n,
+              static_cast<uint8_t*>(tapbuf_[stage]) + size_t(inst) * n * t.width, t.width, t.width, s);
+}
+
+// x_out of instance `inst`: its rows of X with its pending MLP output combined in (hc_combine on the tap rows)
+void Engine::tap_prev_out(int inst, cudaStream_t s) {
+  if (inst < 0) return;
+  const int st = tap_idx("x_out"), n = int(taps_.size());
+  keep(st, inst, X_, kX * 2, s);
+  gather_rows(bo_, kHidden * 2, d_taps_, n, tmp_bo_, kHidden * 2, kHidden * 2, s);
+  gather_rows(inj_m_, 8, d_taps_, n, tmp_inj_, 8, 8, s);
+  hc_combine(reinterpret_cast<bf16*>(static_cast<uint8_t*>(tapbuf_[st]) + size_t(inst) * n * kX * 2), tmp_bo_, tmp_inj_, n, s);
+}
+
+// a LoRA site: before the add lb_<site> ← y's columns; after it ly_<site> ← y's columns and ld_<site> ← the delta
+// (the same lora_up on the tap rows' ranks, fp32 out). y0: the site's first column of the call's row 0
+void Engine::lora_taps(const char* site, int j, const bf16* y0, long ldy, int w, const bf16* mid, int R, int moff,
+                       const bf16* B, bool before, cudaStream_t s) {
+  const std::string nm(site);
+  if (before) return keep(tap_idx(("lb_" + nm).c_str()), j, y0, ldy, s);
+  keep(tap_idx(("ly_" + nm).c_str()), j, y0, ldy, s);
+  const int st = tap_idx(("ld_" + nm).c_str()), n = int(taps_.size());
+  gather_rows(mid, long(R) * 2, d_taps_, n, tmp_mid_, long(R) * 2, R * 2, s);
+  const LoraUp up{B, w, moff, nullptr, 0, reinterpret_cast<float*>(static_cast<uint8_t*>(tapbuf_[st]) + size_t(j) * n * w * 4)};
+  lora_up(tmp_mid_, R, &up, 1, n, s);
+}
+
+Engine::LoopFacts Engine::loop_facts() const {
+  LoopFacts f;
+  if (!lw_) return f;
+  const long long e = lw_->T - 1, st = (long long)(kGdnSB + kGdnConvB);
+  f.passes = lw_->T;
+  f.token_bytes = e * 4 * (1024 + 256 + 256 / kIdxRatio);  // 4 QSA layers: K‖V, raw indexer key, a compressed one per 4
+  f.slot_bytes = e * 12 * (st + 2LL * (long long)gdn_rec_bytes());  // 12 GDN layers: state + conv tail, 2 record sets
+  f.ckpt_bytes = e * 12 * st;
+  f.gib = loop_bytes_ / 1073741824.0;
+  return f;
 }
 
 // ---- the step -------------------------------------------------------------------------------------------------------
@@ -451,12 +754,13 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       h.push_back(ids[j]);
     }
   }
-  std::vector<void*> ptrs(size_t(kLayers) * 3 * S, nullptr), pcs(B);
-  for (int i = 0; i < kLayers; i++) {
-    const Layer& l = *L_[i];
+  const int nV = int(vl_.size());  // the layer instances (with the loop: each pass's own cache layers)
+  std::vector<void*> ptrs(size_t(nV) * 3 * S, nullptr), pcs(B);
+  for (int i = 0; i < nV; i++) {
+    const VL& l = vl_[i];
     for (int b = 0; b < B; b++) {
       void** q = ptrs.data() + size_t(i) * 3 * S;
-      if (l.qsa) {
+      if (l.qi >= 0) {
         q[b] = d_qc_ + size_t(l.qi) * S + slot[b];
       } else {
         const size_t g = size_t(l.gi) * S + slot[b];
@@ -487,9 +791,11 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   pen_ = verify && spec && spec->pen_on;
   // the scheduling: lanes (one sequence, P260), the decode path's graph (P201), else eager — chunks over kCall rows of
   // one sequence take the lanes' halves as their calls' pieces in any plan
-  const bool sync = sync_mode() != 0;
-  const bool lanes = B == 1 && M >= 2048 && !sync && patch::on(patch::pf_lanes);
-  const bool graph = !sync && M <= kGraphRows && n_media_ == 0 && (all_logits || M == B) && patch::on(patch::step_graph);
+  const bool sync = sync_mode() != 0, taps = !taps_.empty();  // gate taps: the eager plan, one call (≤ kCall rows)
+  if (taps && M > kCall) qlog::fail("taps", "a %d-row step (taps: ≤ %d)", M, kCall);
+  const bool lanes = B == 1 && M >= 2048 && !sync && !taps && patch::on(patch::pf_lanes);
+  const bool graph = !sync && !taps && M <= kGraphRows && n_media_ == 0 && (all_logits || M == B) &&
+                     patch::on(patch::step_graph);
   std::vector<int> lss;
   lmax_.clear();
   if (lanes || M > kCall) {
@@ -529,7 +835,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   if (lanes) pm.lanes = &lanes_;
   if (graph && patch::on(patch::graph_split)) {  // P383: parts cut before Q38_GRAPH_SPLIT's layers (default 2)
     const char* e = std::getenv("Q38_GRAPH_SPLIT");
-    pm.cuts = parse_cuts(e && *e ? e : "2", kLayers);
+    pm.cuts = parse_cuts(e && *e ? e : "2", prog_.nlayers());
   }
   const auto& P = prog_.plan(M, pm);
   if (graph)
@@ -611,8 +917,8 @@ void Engine::dcopy(const std::vector<CopyJob>& jobs, bool batch) {
 // gdn_commit = gdn_flush). P2504's pending rows before any use of a state but a verify; without it, a commit's rows.
 void Engine::replay_gdn(const std::vector<int>& slots, const std::vector<int>& n, const std::vector<int>& par) {
   const int B = int(slots.size()), S = c_.slots;
-  std::vector<const void*> st(size_t(kGdnLayers) * B), rc(st.size());
-  for (int l = 0; l < kGdnLayers; l++)
+  std::vector<const void*> st(size_t(nG_) * B), rc(st.size());
+  for (int l = 0; l < nG_; l++)
     for (int b = 0; b < B; b++) {
       const size_t g = size_t(l) * S + slots[b];
       st[size_t(l) * B + b] = d_gst_ + g, rc[size_t(l) * B + b] = d_rec_ + g * 2 + par[b];
@@ -620,7 +926,7 @@ void Engine::replay_gdn(const std::vector<int>& slots, const std::vector<int>& n
   CUDA_CHECK(cudaMemcpyAsync(d_fst_, st.data(), st.size() * sizeof(void*), cudaMemcpyHostToDevice, s_));
   CUDA_CHECK(cudaMemcpyAsync(d_frec_, rc.data(), rc.size() * sizeof(void*), cudaMemcpyHostToDevice, s_));
   CUDA_CHECK(cudaMemcpyAsync(d_fn_, n.data(), B * sizeof(int), cudaMemcpyHostToDevice, s_));
-  gdn_commit(d_fst_, d_frec_, d_fn_, kGdnLayers, B, s_);
+  gdn_commit(d_fst_, d_frec_, d_fn_, nG_, B, s_);
   cache_->rec_applied(k_gdn_, slots);
 }
 

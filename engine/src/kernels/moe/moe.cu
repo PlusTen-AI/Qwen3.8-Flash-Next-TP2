@@ -105,6 +105,7 @@ struct Args {
   const uint8_t* sc4;  // P1200: 4-bit scale records [512][p014::kSC] (k_experts<true> only)
   const uint8_t *rp, *rpb;  // P2605: router 12-bit blocks, row bases (k_route<NT, true> only)
   const uint32_t* rpx;      // P2605: exception slots per warp span
+  const float* rdelta = nullptr;  // loop layers (moe_forward_loop): fp32 [M][512] added to the bf16 logits, or null
 };
 }  // namespace
 
@@ -436,6 +437,7 @@ __global__ void __launch_bounds__(256, 2) k_route(Args a) {
     float s = 0.f;
 #pragma unroll
     for (int p = 0; p < 3; p++) s += __ldcg(a.rpart + (size_t(p) * kMaxM + tok) * kExperts + e);
+    if (a.rdelta) s = bf16r(s) + a.rdelta[size_t(tok) * kExperts + e];  // loop layers: bf16(logit + LoRA delta)
     a.logits[size_t(tok) * kExperts + e] = __float2bfloat16_rn(s);
   }
   __threadfence();
@@ -876,6 +878,14 @@ void fix_scales(uint8_t* w, uint8_t* s, int rows, int kbytes, const std::string&
       }
     }
 }
+// the loop adapter's layers (moe_forward_loop): the router delta, the shared term off — its down block read from
+// zeros (se = bf16(σ · bf16(0)) = 0, out = bf16(bf16(Σ_e y_e) + 0)); the zero blocks are made once (moe_loop_ready)
+struct MoeLoopX {
+  const float* rdelta = nullptr;
+  bool zero_shared = false;
+};
+uint8_t *g_zsw2 = nullptr, *g_zss2 = nullptr;
+constexpr size_t kZsw2 = size_t(T2) * KS2 * 32 * 8, kZss2 = size_t(T2) * 8 * (KS2 / 2) * 2;
 }  // namespace
 
 #include "kernels/moe/moe_large.cuh"  // large-M (prefill) path, M > 64
@@ -1070,24 +1080,28 @@ void moe_free(MoeW* m) {
 }
 
 namespace {
-Args make_args(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, const MoeDbg& dbg) {
+Args make_args(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, const MoeDbg& dbg,
+               const MoeLoopX& lx = {}) {
   const bool p17 = patch::on(patch::router_pack12) && w->rp;
-  return Args{v, out, M, w->ex, w->gs, w->rt, w->sw13, w->ss13, w->sw2, w->ss2, w->sg, w->xf, w->hs, w->hr,
-              w->logits, w->y, w->se, w->sig, w->rpart, w->upart, w->spart, w->plan, w->sy, topk_out, topw_out,
-              dbg.routed, dbg.shared, patch::on(patch::moe_scale4) ? w->sc4 : nullptr,
-              p17 ? w->rp : nullptr, p17 ? w->rpb : nullptr, p17 ? w->rpx : nullptr};
+  Args a{v, out, M, w->ex, w->gs, w->rt, w->sw13, w->ss13, w->sw2, w->ss2, w->sg, w->xf, w->hs, w->hr,
+         w->logits, w->y, w->se, w->sig, w->rpart, w->upart, w->spart, w->plan, w->sy, topk_out, topw_out,
+         dbg.routed, dbg.shared, patch::on(patch::moe_scale4) ? w->sc4 : nullptr,
+         p17 ? w->rp : nullptr, p17 ? w->rpb : nullptr, p17 ? w->rpx : nullptr};
+  if (lx.zero_shared) a.sw2 = g_zsw2, a.ss2 = g_zss2;
+  a.rdelta = lx.rdelta;
+  return a;
 }
-}  // namespace
 
-void moe_forward_dbg(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, const MoeDbg& dbg,
-                     cudaStream_t s) {
+void moe_run(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, const MoeDbg& dbg,
+             const MoeLoopX& lx, cudaStream_t s) {
   if (M <= 0) return;
+  if (lx.zero_shared && !g_zsw2) qlog::fail("moe", "moe_forward_loop before moe_loop_ready");
   if (M > kMaxM) {
     if (M > kMaxML) qlog::fail("moe", "M %d > %d", M, kMaxML);
-    moe_large(w, v, out, M, topk_out, topw_out, dbg, s);
+    moe_large(w, v, out, M, topk_out, topw_out, dbg, s, nullptr, lx);
     return;
   }
-  const Args a = make_args(w, v, out, M, topk_out, topw_out, dbg);
+  const Args a = make_args(w, v, out, M, topk_out, topw_out, dbg, lx);
   if (M <= 8) launch<1>(a, s);
   else if (M <= 16) launch<2>(a, s);
   else if (M <= 32) launch<4>(a, s);
@@ -1096,6 +1110,28 @@ void moe_forward_dbg(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_o
   if (dbg.logits) CUDA_CHECK(cudaMemcpyAsync(dbg.logits, w->logits, sizeof(bf16) * M * kExperts, cudaMemcpyDeviceToDevice, s));
   if (dbg.h_shared) CUDA_CHECK(cudaMemcpyAsync(dbg.h_shared, w->hs, sizeof(bf16) * M * I, cudaMemcpyDeviceToDevice, s));
   if (dbg.n_experts) CUDA_CHECK(cudaMemcpyAsync(dbg.n_experts, &w->plan->U, sizeof(int), cudaMemcpyDeviceToDevice, s));
+}
+}  // namespace
+
+void moe_forward_dbg(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, const MoeDbg& dbg,
+                     cudaStream_t s) {
+  moe_run(w, v, out, M, topk_out, topw_out, dbg, MoeLoopX{}, s);
+}
+
+void moe_loop_ready() {
+  if (g_zsw2) return;
+  CUDA_CHECK(cudaMalloc(&g_zsw2, kZsw2));
+  CUDA_CHECK(cudaMalloc(&g_zss2, kZss2));
+  CUDA_CHECK(cudaMemset(g_zsw2, 0, kZsw2));
+  CUDA_CHECK(cudaMemset(g_zss2, 0, kZss2));
+  CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+void moe_forward_loop(const MoeW* w, const bf16* v, bf16* out, int M, const float* rdelta, bool zero_shared,
+                      bf16* logits, cudaStream_t s) {
+  MoeDbg dbg;
+  dbg.logits = logits;
+  moe_run(w, v, out, M, nullptr, nullptr, dbg, MoeLoopX{rdelta, zero_shared}, s);
 }
 
 void moe_forward(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, cudaStream_t s) {
