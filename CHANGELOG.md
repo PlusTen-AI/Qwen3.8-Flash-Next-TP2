@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.5.1 — 2026-12-06
+- common: the latest common layer — engines are no longer pinned to a common version; outputs at the defaults unchanged
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.5.0 — 2026-12-04
 - images and video: a request's media let go once its prefill has fed them (the common layer's rule, after the chunk that ends an image's or video's rows), here through `server/media.py` `release`: an item's embeddings go once its prompt's embeddings are with the engine, not before — a prompt whose first image lies in a reused prefix and whose next one comes a chunk later still reads the first one's (the common default would have dropped them there: an error at that chunk for an image from the embeddings cache). Pixels go at the tower's end and the slot's copy once the prompt is read past its last image row, as before
 - `server.max_media_tokens` (new; default 0 = no cap here): a request's image / video tokens at most, counted on the expanded prompt before it is queued (400). This engine keeps its own limits, checked while the media are decoded (`vision.max_media_tokens` 65,536, `max_items` 32, `max_item_mb` 64), so it sets no default

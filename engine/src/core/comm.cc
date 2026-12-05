@@ -254,7 +254,11 @@ Comm::Comm(const Topo& t, size_t staging) : rank_(t.rank), world_(t.world) {
                                                          : size_t(32) << 19;
     t0 = std::chrono::steady_clock::now();
     if (world_ == 2) {
-      rd_ = std::make_unique<RdmaAR>(rank, head_ip, port + 1, elems);
+      auto* r = new RdmaAR(rank, head_ip, port + 1, elems);
+      rd_.reset(r);
+      // P708: graph launches (core/step.h GraphCache) report the calls they replay — counted whatever the patch's state,
+      // used only while it is on (kernels/comm/rdma_ar.h)
+      graph_calls() = GraphCalls{[r] { return r->calls(); }, [r](unsigned long long k) { r->replayed(k); }};
     } else {
       Topo tt = t;
       const char* lk = std::getenv(PLUS_ENV("LINKS"));  // tests: the rails when the binding had none (cfg.links)
@@ -272,6 +276,7 @@ Comm::~Comm() {
   if (cs_) cudaStreamSynchronize(cs_);
   trace_write();
   for (auto& e : tr_pool_) cudaEventDestroy(e);
+  if (world_ == 2 && rd_) graph_calls() = GraphCalls{};  // (P708)
   rd_.reset();
   if (nc_) ncclCommDestroy(nc_);
   for (auto& e : done_)
