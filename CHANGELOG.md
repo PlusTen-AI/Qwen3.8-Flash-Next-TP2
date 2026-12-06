@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.6.3 — 2026-12-06
+- README "Loop adapter": what it is (from the adapter's card) and its speed and memory here (bench_lite at 131K, on against off, and the 640K needle, 30/30); the loop stays off by default. No code change
+
 ## 1.6.2 — 2026-12-06
 - `./start.sh download` fetches the loop adapter when it is on (`[loop] adapter` set: both files of `sliderforthewin/Looped-Qwen3.8-Flash-Next` @ `a54edcd` at that path in the checkpoint folder, in the image, sha256-checked, where the weight files are per `cluster.weights_on`; kept when already there; nothing when off) — common: model hook `download_extra(S)`
 

@@ -45,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.6.2** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.3** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
@@ -320,20 +320,55 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
 
 An optional community fine-tune of this checkpoint, **off by default**:
 [`sliderforthewin/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-Flash-Next)
-(commit `a54edcd`), a 281 MB adapter (`ckpt_final.safetensors` + `ckpt_final.json`). It runs the middle layers 16 … 31
-twice (`loop.passes`, 1 … 8) with LoRA and per-pass deltas and a gated workspace between the passes, and adds LoRA to
-layers 32 … 39.
+(commit `a54edcd`, MIT), a 281 MB adapter (`ckpt_final.safetensors` + `ckpt_final.json`).
 
 - **Off** (`loop.adapter = ""`): the official model, bit for bit; the adapter is never read.
 - **On**: every request of this server goes through it. There is no second model name and no per-request switch
   (`/v1/models` is unchanged). The answers are then the fine-tune's, **not the official model's output**.
-- **Numbers**: none of ours yet. The adapter's card says (its own runs, greedy): 85.12% at 2 passes against 79.46% for
-  the stock model on its pooled 336 problems, 35.8% fewer thinking tokens on its 120 thinking problems, and 93.90%
-  against 95.12% on HumanEval+ without thinking.
-- **Memory**: each pass past the first keeps its own caches for the looped layers, so a token takes more KV and the
-  pool holds fewer tokens; the start line says how much on each node.
 
-To turn it on, set the path, then fetch the files:
+### What it is
+
+From the adapter's card (its runs, not ours):
+
+- It runs the middle 16 layers (16 … 31) twice (`loop.passes`, 1 … 8) and layers 0 … 15 and 32 … 47 once: LoRA with
+  per-pass deltas on the looped layers, a gated workspace between the passes, and LoRA on layers 32 … 39.
+- It merges two adapters: alesha-pro's looped adapter (v3: SFT, then GSPO RL on thinking answers), kept frozen, and 24
+  steps of further tuning (code answers without thinking, half matched to v3 on thinking) with layers 40 … 47 under
+  the output head frozen.
+- Its scorecard (greedy, 2 passes against the stock model): AIME 2025 63.3% → 86.7%, GPQA-Diamond 80.0% → 92.0%,
+  LiveCodeBench v6 57.5% → 80.0%, each with 31–38% fewer thinking tokens; HumanEval+ without thinking 95.1% → 93.9%;
+  all 336 problems 79.5% → 85.1%.
+
+### Speed and memory here
+
+Measured on one pair (2026-12-06, engine 1.6.2) with the inputs of [Performance](#performance); off = the numbers
+there (engine 0.1.4) and the 640K needle of 2026-12-05 (engine 1.5.0).
+
+```
+┌───────────────────────────────────┬────────────────────┬────────────────────┬────────────┐
+│ 131K-token context, bench_lite    │        off (0.1.4) │         on (1.6.2) │   on / off │
+├───────────────────────────────────┼────────────────────┼────────────────────┼────────────┤
+│ one agent writing, tok/s          │               91.3 │               72.8 │      0.80× │
+│   code · JSON · counting          │     94 · 117 · 122 │       78 · 96 · 98 │ 0.81–0.83× │
+│   accepted                        │      61 · 80 · 89% │      65 · 85 · 95% │            │
+│ four agents at once, total tok/s  │                204 │                151 │      0.74× │
+│   code · JSON · counting          │    231 · 283 · 319 │    188 · 225 · 246 │ 0.77–0.81× │
+│ reading a 128K prompt             │ 5,032 tok/s · 26 s │ 3,344 tok/s · 39 s │      0.66× │
+│ next turn after a tool result     │              1.6 s │              4.0 s │            │
+│ tokens in the shared KV pool      │             ~2.13M │             ~1.62M │      0.76× │
+│ needle, 640K prompt, 30 facts     │              30/30 │              30/30 │            │
+└───────────────────────────────────┴────────────────────┴────────────────────┴────────────┘
+```
+
+- Each pass past the first runs layers 16 … 31 again (slower writing and reading, above) and keeps its own caches for
+  them: each node +1.1 GiB, +5,376 B a token, +28 MiB a slot, so the pool holds fewer tokens (still 655,360 a
+  request). The start line says how much on each node.
+- The needle (`checks/needle.py --lens 640`, thinking off, temperature 0): 30/30, first read 203 s (3,229 tokens/s,
+  off 137 s), later questions 3.2 s to first token.
+
+### Turning it on
+
+Set the path, then fetch the files:
 
 ```toml
 # serve.local.toml
