@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.6.4 — 2026-12-07
+- common: memory guard (bounded wait, then 503 + Retry-After), ring caches from the KV pool (ring_kind), the tool-call grammar hook (P808, off), sampled draft rounds verify with the drafter's own truncation, the DSpark library; defaults unchanged (goldens identical)
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.6.3 — 2026-12-06
 - README "Loop adapter": what it is (from the adapter's card) and its speed and memory here (bench_lite at 131K, on against off, and the 640K needle, 30/30); the loop stays off by default. No code change
 
