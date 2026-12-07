@@ -45,7 +45,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.6.4** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.5** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
