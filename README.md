@@ -19,21 +19,25 @@ acceptance, two-rail RDMA between the Sparks, images and videos. No quality is t
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-```
-┌────────────────────────────────────────────────────────────────┬─────────────────────────┐
-│ Qwen3.8-Flash-Next on 2x DGX Spark · 131K-token context        │              plus 0.1.4 │
-├────────────────────────────────────────────────────────────────┼─────────────────────────┤
-│ one agent writing                                              │              91.3 tok/s │
-│   code · JSON · counting                                       │    94 · 117 · 122 tok/s │
-│ four agents at once, total                                     │               204 tok/s │
-│   code · JSON · counting                                       │   231 · 283 · 319 tok/s │
-│ reading a 128K prompt                                          │      5,032 tok/s · 26 s │
-│ reading a 640K prompt                                          │     4,669 tok/s · 138 s │
-│ an agent's next turn after a tool result                       │    1.6 s to first token │
-│ context a request · in the shared KV pool (15 GiB kept free)   │        655,360 · ~2.13M │
-└────────────────────────────────────────────────────────────────┴─────────────────────────┘
-  server/bench_lite.py · effort xhigh · default sampling (T 1.0, top_k 20, top_p 0.95) · seed 1
-```
+**Decode on 2x DGX Spark, tok/s** (plus 0.1.4 · `server/bench_lite.py` · 131K-token context · effort xhigh ·
+default sampling T 1.0, top_k 20, top_p 0.95 · seed 1)
+
+| | one agent | four agents at once, total |
+| --- | ---: | ---: |
+| writing | **91.3** | **204** |
+| code | 94 | 231 |
+| JSON | 117 | 283 |
+| counting | 122 | 319 |
+
+**Prompts** (plus 0.1.4 · `server/bench_lite.py`)
+
+| | tok/s | first token |
+| --- | ---: | ---: |
+| reading a 128K prompt | **5,032** | 26 s |
+| reading a 640K prompt | 4,669 | 138 s |
+| an agent's next turn after a tool result | | **1.6 s** |
+
+Context: **655,360** tokens a request · **~2.13M** in the shared KV pool (15 GiB kept free).
 
 ```sh
 git clone https://github.com/PlusTen-AI/Qwen3.8-Flash-Next-TP2.git && cd Qwen3.8-Flash-Next-TP2
@@ -45,7 +49,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.6.7** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.8** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
@@ -95,45 +99,40 @@ written after the first over the writing time.
 
 The summary is at the top. In detail:
 
-```
-┌──────────────────────────────────────────────────┬─────────┬─────────┬─────────┬─────────┐
-│ 1 to 4 at once                                   │       1 │       2 │       3 │       4 │
-├──────────────────────────────────────────────────┼─────────┼─────────┼─────────┼─────────┤
-│ decode, total tok/s                              │    91.3 │   134.6 │   166.2 │   204.2 │
-│ accepted                                         │     59% │     58% │     56% │     60% │
-│ prefill, total tok/s (cold 130K prompts)         │   5,056 │   5,034 │   5,034 │   5,021 │
-│ slowest first token                              │    26 s │    52 s │    78 s │   104 s │
-└──────────────────────────────────────────────────┴─────────┴─────────┴─────────┴─────────┘
-```
+**1 to 4 at once** (131K-token context · effort xhigh · T 1.0, top_k 20, top_p 0.95 · seed 1)
+
+| | 1 | 2 | 3 | 4 |
+| --- | ---: | ---: | ---: | ---: |
+| decode, total tok/s | **91.3** | 134.6 | 166.2 | **204.2** |
+| accepted | 59% | 58% | 56% | 60% |
+| prefill, total tok/s (cold 130K prompts) | **5,056** | 5,034 | 5,034 | 5,021 |
+| slowest first token | 26 s | 52 s | 78 s | 104 s |
 
 Decode depends on how predictable the text is (accepted = drafts the model kept):
 
-```
-┌────────────────────────────────────────────┬───────────┬──────────┬───────────┬──────────┐
-│ decode by item, tok/s                      │ 1 at once │ accepted │ 4 at once │ accepted │
-├────────────────────────────────────────────┼───────────┼──────────┼───────────┼──────────┤
-│ coding                                     │      94.1 │      61% │     231.0 │      61% │
-│ JSON                                       │     116.5 │      80% │     283.1 │      82% │
-│ reasoning                                  │      90.2 │      58% │     238.1 │      62% │
-│ summary                                    │     106.6 │      74% │     258.7 │      73% │
-│ prose                                      │     103.6 │      70% │     237.5 │      68% │
-│ prose (Korean)                             │      88.2 │      55% │     188.4 │      43% │
-│ counting                                   │     121.7 │      89% │     318.9 │      94% │
-└────────────────────────────────────────────┴───────────┴──────────┴───────────┴──────────┘
-```
+**Decode by item, tok/s** (131K-token context · effort xhigh · T 1.0, top_k 20, top_p 0.95 · seed 1)
 
-Prefill by prompt length, one cold read each, and the next turn of that conversation (+6,718 new tokens, the rest
-reused):
+| | 1 at once | accepted | 4 at once | accepted |
+| --- | ---: | ---: | ---: | ---: |
+| coding | **94.1** | 61% | **231.0** | 61% |
+| JSON | 116.5 | 80% | 283.1 | 82% |
+| reasoning | 90.2 | 58% | 238.1 | 62% |
+| summary | 106.6 | 74% | 258.7 | 73% |
+| prose | 103.6 | 70% | 237.5 | 68% |
+| prose (Korean) | 88.2 | 55% | 188.4 | 43% |
+| counting | 121.7 | 89% | 318.9 | 94% |
 
-```
-┌──────────────────────────────────┬───────┬────────┬────────┬─────────┬─────────┬─────────┐
-│ prefill by prompt length         │    8K │    32K │   128K │    256K │    512K │    640K │
-├──────────────────────────────────┼───────┼────────┼────────┼─────────┼─────────┼─────────┤
-│ first token                      │ 1.7 s │  6.4 s │ 25.9 s │  52.6 s │ 109.2 s │ 138.2 s │
-│ tok/s                            │ 4,760 │  5,128 │  5,032 │   4,944 │   4,790 │   4,669 │
-│ next turn (+6.7K new tokens)     │ 1.4 s │  1.5 s │  1.6 s │   1.7 s │   2.2 s │   2.1 s │
-└──────────────────────────────────┴───────┴────────┴────────┴─────────┴─────────┴─────────┘
-```
+**Prefill by prompt length** (one cold read each · the next turn of that conversation: +6,718 new tokens, the rest
+reused)
+
+| prompt | first token | tok/s | next turn (+6.7K new tokens) |
+| ---: | ---: | ---: | ---: |
+| 8K | 1.7 s | 4,760 | 1.4 s |
+| 32K | 6.4 s | 5,128 | 1.5 s |
+| 128K | **25.9 s** | **5,032** | **1.6 s** |
+| 256K | 52.6 s | 4,944 | 1.7 s |
+| 512K | 109.2 s | 4,790 | 2.2 s |
+| 640K | 138.2 s | 4,669 | 2.1 s |
 
 - Prompts are read in 16,384-token chunks (3.3 s each at 128K); requests that are decoding run a round between chunks
   (or between pieces of a chunk with `server.decode_chunk`).
@@ -245,14 +244,11 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
   first; then the pool takes what is left on the node with less of it, less `memory_free_gib` (15), at most
   `kv_pool_gib`. The pool is shared by the 8 slots.
 
-```
-┌────────────────────────────┬────────────────┬────────────────────┬───────────────────────┐
-│ settings                   │ KV pool a node │ tokens in the pool │ 640K requests at once │
-├────────────────────────────┼────────────────┼────────────────────┼───────────────────────┤
-│ defaults, 15 GiB kept free │       34.6 GiB │             ~2.12M │                     3 │
-└────────────────────────────┴────────────────┴────────────────────┴───────────────────────┘
-  measured at a start of one pair (2026-11-18)
-```
+**KV pool** (measured at a start of one pair, 2026-11-18)
+
+| settings | KV pool a node | tokens in the pool | 640K requests at once |
+| --- | ---: | ---: | ---: |
+| defaults, 15 GiB kept free | 34.6 GiB | **~2.12M** | **3** |
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
@@ -344,21 +340,19 @@ From the adapter's card (its runs, not ours):
 Measured on one pair (2026-12-06, engine 1.6.2) with the inputs of [Performance](#performance); off = the numbers
 there (engine 0.1.4) and the 640K needle of 2026-12-05 (engine 1.5.0).
 
-```
-┌───────────────────────────────────┬────────────────────┬────────────────────┬────────────┐
-│ 131K-token context, bench_lite    │        off (0.1.4) │         on (1.6.2) │   on / off │
-├───────────────────────────────────┼────────────────────┼────────────────────┼────────────┤
-│ one agent writing, tok/s          │               91.3 │               72.8 │      0.80× │
-│   code · JSON · counting          │     94 · 117 · 122 │       78 · 96 · 98 │ 0.81–0.83× │
-│   accepted                        │      61 · 80 · 89% │      65 · 85 · 95% │            │
-│ four agents at once, total tok/s  │                204 │                151 │      0.74× │
-│   code · JSON · counting          │    231 · 283 · 319 │    188 · 225 · 246 │ 0.77–0.81× │
-│ reading a 128K prompt             │ 5,032 tok/s · 26 s │ 3,344 tok/s · 39 s │      0.66× │
-│ next turn after a tool result     │              1.6 s │              4.0 s │            │
-│ tokens in the shared KV pool      │             ~2.13M │             ~1.62M │      0.76× │
-│ needle, 640K prompt, 30 facts     │              30/30 │              30/30 │            │
-└───────────────────────────────────┴────────────────────┴────────────────────┴────────────┘
-```
+**Loop off and on** (131K-token context · bench_lite · the inputs of [Performance](#performance))
+
+| | off (0.1.4) | on (1.6.2) | on / off |
+| --- | ---: | ---: | ---: |
+| one agent writing, tok/s | 91.3 | **72.8** | **0.80×** |
+| &nbsp;&nbsp;code · JSON · counting | 94 · 117 · 122 | 78 · 96 · 98 | 0.81–0.83× |
+| &nbsp;&nbsp;accepted | 61 · 80 · 89% | 65 · 85 · 95% | |
+| four agents at once, total tok/s | 204 | **151** | **0.74×** |
+| &nbsp;&nbsp;code · JSON · counting | 231 · 283 · 319 | 188 · 225 · 246 | 0.77–0.81× |
+| reading a 128K prompt | 5,032 tok/s · 26 s | 3,344 tok/s · 39 s | 0.66× |
+| next turn after a tool result | 1.6 s | 4.0 s | |
+| tokens in the shared KV pool | ~2.13M | ~1.62M | 0.76× |
+| needle, 640K prompt, 30 facts | 30/30 | 30/30 | |
 
 - Each pass past the first runs layers 16 … 31 again (slower writing and reading, above) and keeps its own caches for
   them: each node +1.1 GiB, +5,376 B a token, +28 MiB a slot, so the pool holds fewer tokens (still 655,360 a
