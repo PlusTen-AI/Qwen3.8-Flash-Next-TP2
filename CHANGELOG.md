@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.6.15 — 2026-12-12
+- chat: "developer" messages become system ones, and when one is sent and a system message is not first, all system messages are merged into one at the front ("\n\n" between them) — current vLLM's rule for a template that does not name the developer role; before, the template refused the role (HTTP 400)
+- common: a chat template's content format ("openai" / "string") is detected from the template as vLLM does (this engine's own message normaliser: its prompts are unchanged)
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.6.14 — 2026-12-12
 - common: a model can own ./start.sh download when its nodes hold one rank part each (hook download_rank); GEMM library format MXFP4 weights with FP8 activations (kGemmMx4A8) and the expert format file for it — other engines' kernels and output unchanged
 - image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
