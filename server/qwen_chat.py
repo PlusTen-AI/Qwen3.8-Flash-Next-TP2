@@ -86,14 +86,20 @@ def normalize_messages(messages, quote=None, media=None):
     {"type": "video"} items and their (kind, url) are appended in order; without it such parts are a 400 (the model
     would otherwise answer as if there were no image).
     quote (Chat.quote, server.plain_specials): the special-token texts a client wrote become ordinary text — in every
-    message's content (system included), reasoning and tool-call arguments (tool definitions: quote_tools)."""
+    message's content (system included), reasoning and tool-call arguments (tool definitions: quote_tools).
+    "developer" messages become system ones and, when any is sent and a system message is not first, all system
+    messages are merged into one string at the front ("\\n\\n" between them, a list's text parts by "\\n") — current
+    vLLM's rule for a template that does not name the developer role (this one does not; common/server/chat.py
+    normalize_messages does the same for the other engines)."""
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty list")
-    out = []
+    out, dev = [], False
     for m in messages:
         if not isinstance(m, dict) or "role" not in m:
             raise ValueError("each message needs a role")
         m = dict(m)
+        if m["role"] == "developer":
+            m["role"], dev = "system", True
         c = m.get("content")
         parts = [{"type": "text", "text": c}] if isinstance(c, str) else [] if c is None else list(c)
         for i, p in enumerate(parts):
@@ -137,6 +143,11 @@ def normalize_messages(messages, quote=None, media=None):
                     calls.append({**t, "function": f})
                 m["tool_calls"] = calls
         out.append(m)
+    if dev and any(m["role"] == "system" for m in out[1:]):
+        sysc = [c if isinstance(c, str) else "\n".join(p.get("text", "") for p in c if p.get("type") == "text")
+                for c in (m["content"] for m in out if m["role"] == "system")]
+        sysc = [c for c in sysc if c]
+        out = [{"role": "system", "content": "\n\n".join(sysc)}] + [m for m in out if m["role"] != "system"]
     return out
 
 
