@@ -43,7 +43,7 @@ def one(i):
     req = urllib.request.Request(a.url + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     r = json.loads(urllib.request.urlopen(req, timeout=7200).read())
     msg = r["choices"][0]["message"]
-    rec = {"i": i, "split": "build" if i % 2 == 0 else "eval", "kind": p["kind"], "reasoning": msg.get("reasoning_content") or "",
+    rec = {"i": i, "split": "build" if i % 2 == 0 else "eval", "kind": p["kind"], "reasoning": msg.get("reasoning") or "",
            "content": msg.get("content") or "", "tool_calls": msg.get("tool_calls") or [], "usage": r.get("usage")}
     with lock:
         with open(a.out, "a") as f:

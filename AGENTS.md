@@ -159,7 +159,7 @@ Tell the person:
   `server.context`); a request without `max_tokens` may write up to 131,072.
 - Thinking is on by default. `reasoning_effort`: `none` / `no_think` = off; `minimal` / `low` = low; `medium` =
   medium; `high` / `xhigh` / `max` or not sent = xhigh (the template's top level). No thinking budget by default (a
-  request's `thinking_token_budget` sets one). The reasoning comes back as `reasoning` (also `reasoning_content`).
+  request's `thinking_token_budget` sets one). The reasoning comes back as `reasoning`.
 - Images and video: `image_url` / `video_url` parts in user messages as `data:` URLs (`http(s)://` only with
   `vision.fetch_urls`); up to 32 a request.
 - Up to 8 requests are served at once; more wait in line.

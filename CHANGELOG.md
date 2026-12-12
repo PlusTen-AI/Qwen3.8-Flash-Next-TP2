@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.6.16 — 2026-12-13
+- common: the server sends the reasoning text under one key, reasoning, as vLLM does (reasoning_content is no longer sent beside it); off unless an engine turns them on: prompts read together (server.prefill_pack), a checkpoint saved inside a prefill step (server.checkpoint_inside), copy drafts in shared rounds (decode.copy_shared), P133 ar_fused2, FP8 GEMM epilogue operands staged in shared memory
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.6.15 — 2026-12-12
 - chat: "developer" messages become system ones, and when one is sent and a system message is not first, all system messages are merged into one at the front ("\n\n" between them) — current vLLM's rule for a template that does not name the developer role; before, the template refused the role (HTTP 400)
 - common: a chat template's content format ("openai" / "string") is detected from the template as vLLM does (this engine's own message normaliser: its prompts are unchanged)

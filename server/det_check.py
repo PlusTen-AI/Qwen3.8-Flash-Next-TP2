@@ -18,7 +18,7 @@ def ask(msgs, seed, mt=120):
     body = {"model": "x", "messages": msgs, "max_tokens": mt, "seed": seed}
     req = urllib.request.Request(a.url + "/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"})
     m = json.loads(urllib.request.urlopen(req, timeout=600).read())["choices"][0]["message"]
-    return (m.get("reasoning_content") or "") + "||" + (m.get("content") or "")
+    return (m.get("reasoning") or "") + "||" + (m.get("content") or "")
 
 
 c1 = [{"role": "user", "content": doc + "\n\nSummarize this in three sentences."}]

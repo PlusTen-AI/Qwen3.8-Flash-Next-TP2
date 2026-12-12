@@ -45,7 +45,7 @@ def run(prompt, think, seed):
         usage = ch.get("usage") or usage
         for c in ch.get("choices", []):
             d = c.get("delta", {})
-            r, ct = d.get("reasoning_content") or "", d.get("content") or ""
+            r, ct = d.get("reasoning") or "", d.get("content") or ""
             if (r or ct) and first is None:
                 first = time.time()
             nr += len(r)

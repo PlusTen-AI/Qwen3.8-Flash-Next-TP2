@@ -1,8 +1,8 @@
 #!/bin/bash
 # run.sh [step...] — tools 1–5 in one go (Mac): sync → pre → image → table → dump → floor. Default: all, in that order.
 # floor uses the newest dump (expert overlap measured from its router logits).
-# Stops at the first failure. Screen: one line per step. Details: <work>/results/runs/<id>/ on the head (C),
-# copied back (small files) to results/runs/<id>/ here. Raw dumps stay on C (rank0) and D (rank1).
+# Stops at the first failure. Screen: one line per step. Details: <work>/results/runs/<id>/ on the head,
+# copied back (small files) to results/runs/<id>/ here. Raw dumps stay on the two nodes (rank 0, rank 1).
 set -uo pipefail
 cd "$(dirname "$0")" && . tools/qlog.sh && . tools/dev.sh
 STEPS=("${@:-all}"); [ "${STEPS[0]}" = all ] && STEPS=(sync pre image table dump floor)

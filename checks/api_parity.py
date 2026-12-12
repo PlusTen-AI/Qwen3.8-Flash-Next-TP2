@@ -85,7 +85,7 @@ with urllib.request.urlopen(req, timeout=900) as r:
             keys |= set(c0["delta"])
             tdel += c0["delta"].get("tool_calls") or []
             fin = c0.get("finish_reason") or fin
-say({"reasoning", "reasoning_content"} <= keys and tdel and fin == "tool_calls" and usage and
+say("reasoning" in keys and "reasoning_content" not in keys and tdel and fin == "tool_calls" and usage and
     usage.get("completion_tokens_details", {}).get("reasoning_tokens", 0) > 0, "stream",
     f"delta keys {sorted(keys)} · tool deltas {[(d.get('id', '')[:14], d['function'].get('name'), d['function'].get('arguments')) for d in tdel]} · "
     f"finish {fin} · usage {usage}")
