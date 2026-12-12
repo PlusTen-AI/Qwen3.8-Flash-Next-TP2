@@ -14,6 +14,7 @@
 #include "model/model.h"
 #include "model/patches.h"
 #include "iface_bind.h"
+#include "lp_bind.h"
 
 using namespace q38;
 
@@ -335,6 +336,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   }, nogil());
   m.def("pen_begin", &pen_begin, nogil());
   m.def("pen_add", &pen_add, nogil());
+  // *opt* prompt_lp(row0, targets, top) → (lp, rank, ids, lps): prompt log-probabilities (model/lp.cc)
+  PLUS_NS::lpb::def(m, [](int row0, const std::vector<int>& t, int top) { return E->prompt_lp(row0, t, top); });
   m.def("draft_init", &draft_init);
   m.def("spec_begin", &spec_begin, py::arg("slot"), py::arg("temp"), py::arg("seed"), py::arg("lrow") = 0,
         py::arg("top_k") = 0, py::arg("top_p") = 1.0, py::arg("min_p") = 0.0, py::arg("rep") = 1.0,
