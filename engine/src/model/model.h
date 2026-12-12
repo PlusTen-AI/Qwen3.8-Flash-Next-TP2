@@ -25,6 +25,7 @@
 #include "kernels/misc/copy.h"
 #include "kernels/moe/moe.h"
 #include "kernels/qsa/qsa.h"
+#include "kernels/lp/lp.h"
 #include "kernels/sample/sample.h"
 
 namespace q38 {
@@ -106,6 +107,9 @@ class Engine {
   size_t kv_sole(int slot) const { return cache_->sole(slot); }
   size_t kv_shared(long q) const { return cache_->share_maps(q); }
   size_t kv_copies(long q) const { return cache_->share_copies(q); }
+  // the optional iface call prompt_lp (docs/iface.md §1.2; model/lp.cc on kernels/lp): the log-probabilities of the
+  // last step's rows row0 … under the head, as the step's head op runs it
+  LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
   std::vector<double> mem_free();  // MemAvailable GiB of both ranks (a collective: both ranks call it)
 
   // Images / videos. set_mrope: the slot's RoPE positions (mRoPE) — pos3 [n, 3] = (t, h, w) of positions 0 … n − 1 —
@@ -180,6 +184,7 @@ class Engine {
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<PComm> pc_;
   cudaStream_t s_ = nullptr;
+  std::unique_ptr<Lp> lp_;       // prompt_lp's pass (made at its first call)
   std::unique_ptr<KvPool> pool_;
   std::unique_ptr<Caches> cache_;
   int k_kv_ = -1, k_ikr_ = -1, k_ikc_ = -1, k_gdn_ = -1, k_ple_ = -1;  // cache kinds (QSA rows: layer 12 = the MTP's)
