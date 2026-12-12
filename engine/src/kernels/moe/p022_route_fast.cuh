@@ -3,7 +3,7 @@
 // patch::on(route_cta48). Included by moe.cu inside its anonymous namespace, after k_experts and launch_pdl (Args,
 // Plan, Sync, kRouteBlocks, p017, the k_experts items…).
 //
-// Where k_route's time to plan_ready went (stamped scratch build; results/runs/20261113-p022/README.txt), M = 20, µs after
+// Where k_route's time to plan_ready went (stamped scratch build, 2026-11-13), M = 20, µs after
 // the first k_route block starts: last MMA 14.6 · counted 16.0 · tile logits 19.4 · tail start 19.7 · softmax + top-10
 // 30.6 · masks 31.4 · scan 32.2 · pairs 32.5 · plan_ready 33.1, and k_experts' first routed item ends at 38.3.
 //   · route_tail's top-10 costs ≈ 2 µs per row (lane_best: a 16-step dependent select chain redone in every round) and

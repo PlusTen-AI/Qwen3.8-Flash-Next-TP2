@@ -25,7 +25,7 @@
 // dependent load except for an escaped row.
 // This checkpoint (rank 1, all 48 layers × 512 experts): exceptions 0.17 % of the scales (0.72 per item), 0.32 % of the
 // items over 8, 0.05 % of the rows escaped; MTP experts (plain e4m3 in the checkpoint, built the same way) 0.42 % / 2.4 %.
-// Candidates and numbers: results/runs/20261112-*-p014/README.txt.
+// Candidates and numbers measured 2026-11-12.
 #pragma once
 
 namespace p014 {

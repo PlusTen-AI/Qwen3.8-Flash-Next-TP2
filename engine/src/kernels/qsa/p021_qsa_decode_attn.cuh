@@ -385,7 +385,7 @@ void p21_init() {
 // Calls where k_attn + k_merge stay faster (one CTA per tile, every load in flight at once, small partials): rows ×
 // tiles < 280 + 6·rows (tiles from the max_pos hint — a dense row holds p+1 tokens; unknown → 65, i.e. M ≤ 4; the
 // cluster kernel's latency floor grows with its clusters), or one row per sequence up to 6 (MTP draft passes, plain
-// decode). Measured on C: results/runs/20261113-p021.
+// decode). Measured on one GB10 (2026-11-13).
 bool p21_base(int M, int B, int max_pos) {
   const int tiles = max_pos < 0 ? kMaxTiles : std::min(kMaxTiles, (max_pos + kTileN) / kTileN);
   return M * tiles < 280 + 6 * M || (M == B && M <= 6);

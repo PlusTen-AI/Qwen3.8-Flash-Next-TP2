@@ -49,7 +49,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.6.15** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.16** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
@@ -397,7 +397,7 @@ when ready), `/metrics` (Prometheus, vLLM's names for requests and speculative d
 vLLM 0.32's serving of this model (the reference deployment). A request that sends no sampling fields gets the
 checkpoint's `generation_config.json` (T 1.0, top_k 20, top_p 0.95).
 
-**Thinking.** On by default; the answer carries `reasoning` (also as `reasoning_content`) and `content`, and
+**Thinking.** On by default; the answer carries `reasoning` and `content`, and
 `include_reasoning: false` returns the reasoning as null. Any of these forms is understood, and the template and the
 output parser always see the same decision: `reasoning_effort` (wins over `chat_template_kwargs.reasoning_effort`, as
 in vLLM), `chat_template_kwargs: {"enable_thinking", "reasoning_effort"}`, `reasoning: {"enabled", "effort"}`,
@@ -480,7 +480,7 @@ name both, a picture sent again to be reused from the cache and another picture 
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 46 numbered patches, one line each, 41 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 49 numbered patches, one line each, 41 on by
 default (125 is the server's KV pool switch). The base implementation always stays; a patch adds a variant and has an
 off switch. A patch that changes arithmetic must be bitwise equal to the base (patch_check); the MTP ones (801, 16)
 change only the drafts or how many are kept, never the output distribution. Numbers are one list across the plus
@@ -491,7 +491,7 @@ their earlier names `route_fast`, `ar_split_attn` and `ar_overlap`.
 | Patches | What they do |
 | --- | --- |
 | 1, 75, 260, 672, 673 | Every bf16 all-reduce over two-rail RDMA; in prefill, a chunk in two lanes of the common frame, each lane's all-reduces hidden under the other's compute |
-| 61, 76, 77, 79, 98, 114, 115, 118–120, 131, 165, 670, 671, 772, 773 | The common layer's linears and all-reduce: decode linears as programmatic dependents in Qwen's order (P773), one- / two-warp small-step kernels, paired and grouped launches, split prefill linears; an 8192-row lane's all-reduce in one call, posted flag WRITEs, host sequence numbers (off here: P076, P098, P120, P131, P772) |
+| 61, 76, 77, 79, 98, 114, 115, 118–120, 131, 133, 165, 670, 671, 708, 709, 772, 773 | The common layer's linears and all-reduce: decode linears as programmatic dependents in Qwen's order (P773), one- / two-warp small-step kernels, paired and grouped launches, split prefill linears; an 8192-row lane's all-reduce in one call, posted flag WRITEs, host sequence numbers, 1–2 MiB all-reduces by the fused path, the call count through graph replays, the ring's bulk calls (off here: P076, P098, P120, P131, P133, P708, P709, P772) |
 | 4, 2119, 2120, 2414, 2503, 2714 | Prefill: HC combine fused into the down pass, faster large GEMM tiles, a shorter GDN recurrence path, the QSA indexer's exact top-512 without a full score buffer (at long context each rank selects half the rows), faster MoE down stores |
 | 16, 801, 2504, 3002 | MTP: drafts read a quantized copy of lm_head, block verification, the GDN commit inside the next verify step, head passes on the last row only |
 | 13, 1200, 2415, 2605 | Decode: lossless 12-bit copies of bf16 weights (HC, linears, router) and a 4-bit copy of the experts' scales |

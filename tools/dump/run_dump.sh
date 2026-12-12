@@ -1,5 +1,5 @@
 #!/bin/bash
-# run_dump.sh <run id> — golden dump (reference image: vLLM 0.32, TP=2 C–D, enforce-eager, no MTP, no prefix cache).
+# run_dump.sh <run id> — golden dump (reference image: vLLM 0.32, TP=2, enforce-eager, no MTP, no prefix cache).
 # Needs the reference deployment's vLLM image (site.local.sh DUMP_IMAGE) — removed with that recipe 2026-11-14; the
 # dumps it made (<work>/results/raw/dump/20261111-1632 and 20261113-1910 on both nodes) stay the project's golden.
 # YARN=<factor> (default 4: the serving default, ramp 262,144 at max-model-len 32768; 1.5625 = the first golden).
