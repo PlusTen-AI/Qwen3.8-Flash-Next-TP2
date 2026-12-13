@@ -20,6 +20,8 @@
 // shared bf16(bf16(sigmoid(bf16 logit))·bf16(down)), bf16 add.
 // (The reference quantises the shared down_proj input to MXFP8 even at decode; we keep it bf16 — lossless.)
 // M > 64 (prefill): moe_large.cuh, included below — same weights in place, same per-row fold points, bitwise equal rows.
+// P4300 moe_pf_a4 (p4300_moe_pf_a4.cuh): an A4 call (prompt rows, any M) takes the large-M path with the routed experts
+// W4A4 — the same stored fragments, x and h quantized to NVFP4 by b12x's A4 prefill rule (not decode's bits).
 // P1200 moe_scale4 (p014_moe_scale4.cuh): with the patch on, k_experts reads the routed experts' scales from a lossless
 // 4-bit copy (88,320 B per expert, built at upload) instead of the block's expanded e4m3 bytes (153,600 B) — the same
 // scale words reach sc_fp4, so the same bits; the expanded bytes stay for M > 64 and the patch off.
@@ -31,6 +33,7 @@
 // and a faster routing tail on an SM of its own (top-3 lists for the top-10 rounds) — and k_experts22 replaces
 // k_experts (routed gate/up items queued ahead of the shared down items); same logits, top-k, plan, sig, xf, out.
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -41,6 +44,7 @@
 #include "model/patches.h"
 #include "kernels/misc/p380_pdl.cuh"
 #include "kernels/expert/fmt_nvfp4.cuh"
+#include "kernels/expert/fmt_nvfp4_a4.cuh"  // P4300: the common NVFP4 W4A4 MMA (mma kind::mxf4nvf4)
 
 namespace q38 {
 
@@ -124,6 +128,11 @@ struct MoeW {
   uint8_t *rp = nullptr, *rpb = nullptr;  // P2605: router 12-bit copy (blocks, bases; built when the patch is on at upload)
   uint32_t* rpx = nullptr;                // P2605: its exception slots
   long long p17[5] = {};      // its build: values, exceptions, spans with exceptions, escaped spans, most in one span
+  // P4300 moe_pf_a4 (decoder layers; the MTP's experts are W4A16_NVFP4: none): the FC1 input global scale shared by the
+  // layer's experts (b12x: amin over experts of 1 / max(gate, up input_scale)) and per expert {α_gate, α_up, g2 = 1 /
+  // down input_scale, α_down}, α = weight_scale_2 / the input global scale (fp32)
+  float a4g1 = 0.f;
+  float4* a4s = nullptr;      // [512]
   // per-layer scratch
   bf16 *xf = nullptr, *hs = nullptr, *hr = nullptr, *logits = nullptr, *y = nullptr, *se = nullptr;
   float *sig = nullptr, *rpart = nullptr, *upart = nullptr, *spart = nullptr;
@@ -902,6 +911,7 @@ MoeW* moe_upload(const Weights& W, const std::string& p, bool mtp) {
   // routed experts
   CUDA_CHECK(cudaMalloc(&m->ex, kEB * kExperts));
   std::vector<float> gs(3 * kExperts);
+  std::vector<float> ws2(3 * kExperts), ins(mtp ? 0 : 3 * kExperts);  // P4300: weight_scale_2, input_scale (gate, up, down)
   // P1200: 4-bit scale records built from the same expanded bytes (every row checked on the host), when the patch is on
   const bool p14 = patch::on(patch::moe_scale4);
   constexpr size_t SX = kS13 + kS2;
@@ -925,6 +935,14 @@ MoeW* moe_upload(const Weights& W, const std::string& p, bool mtp) {
       float f;
       std::memcpy(&f, g.data(), 4);
       gs[3 * e + j] = f * 256.f;  // fp4·2^-126 × e4m3·2^118 = w/g·2^-8
+      ws2[3 * e + j] = f;
+      if (!mtp) {
+        auto x = W.raw(pe + gn[j] + ".input_scale");
+        if (x.size() != 4) qlog::fail("moe", "%s%s.input_scale: %zu bytes (fp32 scalar)", pe.c_str(), gn[j], x.size());
+        std::memcpy(&ins[3 * e + j], x.data(), 4);
+        if (!(ins[3 * e + j] > 0.f) || !std::isfinite(ins[3 * e + j]))
+          qlog::fail("moe", "%s%s.input_scale %g (finite, > 0)", pe.c_str(), gn[j], ins[3 * e + j]);
+      }
     }
     uint32_t* w13 = reinterpret_cast<uint32_t*>(blk.data());
     uint8_t* s13 = blk.data() + kW13;
@@ -967,6 +985,18 @@ MoeW* moe_upload(const Weights& W, const std::string& p, bool mtp) {
     for (auto& x : th) x.join();
   }
   m->gs = dupload<float>(gs.data(), gs.size() * 4);
+  if (!mtp) {  // P4300: b12x's A4 prefill scales (vLLM fork nvfp4_csf_utils.py: input_scale = 1 / max(gate, up), the
+               // intermediate scale = 1 / down; b12x planning.py: the shared input scale = their minimum over experts)
+    float amax = 0.f;
+    for (int e = 0; e < kExperts; e++) amax = std::max(amax, std::max(ins[3 * e], ins[3 * e + 1]));
+    m->a4g1 = 1.0f / amax;  // = min_e (1 / max(gate, up)): the reciprocal is monotone and rounds to nearest
+    std::vector<float4> a(kExperts);
+    for (int e = 0; e < kExperts; e++) {
+      const float g2 = 1.0f / ins[3 * e + 2];
+      a[e] = make_float4(ws2[3 * e] / m->a4g1, ws2[3 * e + 1] / m->a4g1, g2, ws2[3 * e + 2] / g2);
+    }
+    m->a4s = dupload<float4>(a.data(), a.size() * sizeof(float4));
+  }
   if (p14) {
     std::vector<uint8_t> sc4(p014::kSC * kExperts);
     std::vector<p014::Stats> st(kExperts);
@@ -1070,7 +1100,7 @@ MoeW* moe_upload(const Weights& W, const std::string& p, bool mtp) {
 
 void moe_free(MoeW* m) {
   if (!m) return;
-  for (void* p : {(void*)m->ex, (void*)m->sc4, (void*)m->rp, (void*)m->rpb, (void*)m->rpx, (void*)m->gs, (void*)m->rt,
+  for (void* p : {(void*)m->ex, (void*)m->sc4, (void*)m->rp, (void*)m->rpb, (void*)m->rpx, (void*)m->gs, (void*)m->a4s, (void*)m->rt,
                   (void*)m->sw13, (void*)m->ss13, (void*)m->sw2, (void*)m->ss2, (void*)m->sg, (void*)m->xf, (void*)m->hs, (void*)m->hr, (void*)m->logits, (void*)m->y,
                   (void*)m->se, (void*)m->sig, (void*)m->rpart, (void*)m->upart, (void*)m->spart, (void*)m->plan,
                   (void*)m->sy})
@@ -1093,14 +1123,16 @@ Args make_args(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, fl
 }
 
 void moe_run(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, const MoeDbg& dbg,
-             const MoeLoopX& lx, cudaStream_t s) {
+             const MoeLoopX& lx, cudaStream_t s, bool a4 = false, bool defer = false) {
   if (M <= 0) return;
   if (lx.zero_shared && !g_zsw2) qlog::fail("moe", "moe_forward_loop before moe_loop_ready");
-  if (M > kMaxM) {
-    if (M > kMaxML) qlog::fail("moe", "M %d > %d", M, kMaxML);
-    moe_large(w, v, out, M, topk_out, topw_out, dbg, s, nullptr, lx);
+  if (a4 && !w->a4s) qlog::fail("moe", "A4 call on experts without input scales (the MTP's: W4A16_NVFP4)");
+  if (M > kMaxM || a4) {  // P4300: an A4 call takes the large-M path whatever M (a prompt row: the same bits in any step)
+    if (M > g_lw.rows) qlog::fail("moe", "M %d > %d (the workspace's rows)", M, g_lw.rows);
+    moe_large(w, v, out, M, topk_out, topw_out, dbg, s, nullptr, lx, a4, defer);
     return;
   }
+  if (defer) qlog::fail("moe", "defer: a decode-path call (M %d)", M);
   const Args a = make_args(w, v, out, M, topk_out, topw_out, dbg, lx);
   if (M <= 8) launch<1>(a, s);
   else if (M <= 16) launch<2>(a, s);
@@ -1114,8 +1146,8 @@ void moe_run(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, floa
 }  // namespace
 
 void moe_forward_dbg(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, const MoeDbg& dbg,
-                     cudaStream_t s) {
-  moe_run(w, v, out, M, topk_out, topw_out, dbg, MoeLoopX{}, s);
+                     cudaStream_t s, bool a4) {
+  moe_run(w, v, out, M, topk_out, topw_out, dbg, MoeLoopX{}, s, a4);
 }
 
 void moe_loop_ready() {
@@ -1128,15 +1160,42 @@ void moe_loop_ready() {
 }
 
 void moe_forward_loop(const MoeW* w, const bf16* v, bf16* out, int M, const float* rdelta, bool zero_shared,
-                      bf16* logits, cudaStream_t s) {
+                      bf16* logits, cudaStream_t s, bool a4) {
   MoeDbg dbg;
   dbg.logits = logits;
-  moe_run(w, v, out, M, nullptr, nullptr, dbg, MoeLoopX{rdelta, zero_shared}, s);
+  moe_run(w, v, out, M, nullptr, nullptr, dbg, MoeLoopX{rdelta, zero_shared}, s, a4);
 }
 
-void moe_forward(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, cudaStream_t s) {
-  moe_forward_dbg(w, v, out, M, topk_out, topw_out, MoeDbg{}, s);
+void moe_forward(const MoeW* w, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, cudaStream_t s,
+                 bool a4, bool defer) {
+  moe_run(w, v, out, M, topk_out, topw_out, MoeDbg{}, MoeLoopX{}, s, a4, defer);
 }
+
+// ---- P4301 / P4502 ---------------------------------------------------------------------------------------------------
+void moe_reserve_rows(int rows) {
+  const int r = std::min(kMaxML16, std::max(kMaxML, (rows + 63) / 64 * 64));
+  if (g_lw_ref) {
+    if (r > g_lw.rows) qlog::fail("moe", "reserve %d rows after the workspace (%d rows) was made", r, g_lw.rows);
+    return;
+  }
+  g_lw_rows = r;
+}
+int moe_rows() { return g_lw_ref ? g_lw.rows : g_lw_rows; }
+size_t moe_ws_bytes() { return g_lw_ref ? g_lw.bytes : 0; }
+bool moe_large_call(int M, bool a4) { return M > kMaxM || a4; }
+void moe_combine(const MoeW* w, bf16* out, int r0, int n, cudaStream_t s) { moe_large_comb(w, out, r0, n, s); }
+
+// ---- P4300 tests ---------------------------------------------------------------------------------------------------
+void moe_a4_scales(const MoeW* w, float* g1, float* a4s) {
+  if (!w->a4s) qlog::fail("moe", "a4 scales: none (the MTP's experts)");
+  *g1 = w->a4g1;
+  CUDA_CHECK(cudaMemcpy(a4s, w->a4s, sizeof(float4) * kExperts, cudaMemcpyDeviceToHost));
+}
+void moe_a4_last(const uint8_t** xq, const uint32_t** xs, const uint8_t** hq, const uint32_t** hs, const int** utok,
+                 const int** meta) {
+  *xq = g_lw.xq, *xs = g_lw.xs, *hq = g_lw.hq, *hs = g_lw.hs4, *utok = g_lw.utok, *meta = g_lw.meta;
+}
+int moe_a4_perm(int p) { return a4::pi(p & 15); }
 
 namespace {
 template <bool PDL = false>
@@ -1231,11 +1290,12 @@ void moe_p022_state(const MoeW* w, int M, int* plan, float* sig, bf16* xf, cudaS
 
 int moe_p022_plan_ints() { return int(sizeof(Plan) / sizeof(int)); }
 
-void moe_forward_prof(const MoeW* w, const bf16* v, bf16* out, int M, float* ms, cudaStream_t s) {
-  if (M <= kMaxM || M > kMaxML) qlog::fail("moe", "prof: M %d outside (%d, %d]", M, kMaxM, kMaxML);
+void moe_forward_prof(const MoeW* w, const bf16* v, bf16* out, int M, float* ms, cudaStream_t s, bool a4) {
+  if ((M <= kMaxM && !a4) || M < 1 || M > g_lw.rows) qlog::fail("moe", "prof: M %d outside (%d, %d]", M, kMaxM, g_lw.rows);
+  if (a4 && !w->a4s) qlog::fail("moe", "prof: A4 call on experts without input scales");
   cudaEvent_t ev[8];
   for (auto& e : ev) CUDA_CHECK(cudaEventCreate(&e));
-  moe_large(w, v, out, M, nullptr, nullptr, MoeDbg{}, s, ev);
+  moe_large(w, v, out, M, nullptr, nullptr, MoeDbg{}, s, ev, MoeLoopX{}, a4);
   CUDA_CHECK(cudaEventSynchronize(ev[7]));
   for (int i = 0; i < 7; i++) CUDA_CHECK(cudaEventElapsedTime(&ms[i], ev[i], ev[i + 1]));
   for (auto& e : ev) CUDA_CHECK(cudaEventDestroy(e));

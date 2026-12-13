@@ -7,8 +7,16 @@
 // (deterministic and batch-invariant like every kernel of this engine).
 #pragma once
 #include "core/common.h"
+#include "kernels/sample/sample.h"  // SparseCand (P019 records)
 
 namespace q38 {
+
+// P809 spec_greedy on P019 records (cands [2][ld][kSparseRec], the rows' two vocabulary halves): per greedy row r
+// (temp[r] not > 0) prob[r] = 2^32 / max(W, 2^32), W = Σ ⌊exp(x − m) · 2^32⌋ over the 2 × kSparseK candidates, m the
+// larger top entry — the argmax's softmax at temperature 1 over the candidates (greedy_conf_rows' formula on the rows
+// the records hold; the tail past them left out). Integer sums: the same float on every rank. Rows with temp[r] > 0
+// keep their prob. The stopping rule's input only (no token depends on it).
+void mtp_conf_cands(const SparseCand* cands, int ld, int R, const float* temp, float* prob, cudaStream_t s);
 
 // y [M, D] = bf16(x · rsqrt(mean(x²) + eps) · (1 + w)), fp32 inside (vLLM GemmaRMSNorm.forward_native). D % 8 == 0,
 // D ≤ 10240. In place allowed (y == x).

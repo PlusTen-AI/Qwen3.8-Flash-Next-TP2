@@ -64,9 +64,10 @@ class Engine {
   // ids / pos [M] (positions consecutive per sequence, the first at the slot's history), slot [B], seq_start [B + 1]
   // (host). Logits: every row (all_logits, M ≤ logit_rows), else the last row of each sequence. verify (≤ kGdnRecRows
   // rows a sequence): the GDN and PLE states record the rows instead of advancing; commit() keeps a prefix of them.
-  // Returns device fp32 [R][kVocab] on both ranks (valid until the next step).
+  // Returns device fp32 [R][kVocab] on both ranks (valid until the next step). prompt: the rows are prompt rows (the
+  // binding's iface kind PROMPT / LAST) — with P4300 moe_pf_a4 their routed experts run W4A4.
   const float* step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
-                    const std::vector<int>& seq_start, bool all_logits, bool verify = false);
+                    const std::vector<int>& seq_start, bool all_logits, bool verify = false, bool prompt = false);
   int logit_rows_last() const { return R_; }
   const float* step_logits() const { return lg_; }
   // the last verify step: keep[b] of its rows of sequence b — GDN records (replayed by the next verify: P2504, or now),
@@ -78,12 +79,32 @@ class Engine {
   // the round loop's target (core/spec.h): reserve / verify / commit / draft (the MTP drafter) and P019's hooks
   SpecTarget target();
   Spec* spec = nullptr;  // the round loop (the binding's): its q rows, penalties and P019 switch
+  // P684 / P809: this model's stopping rule into the round loop's SpecRule (fixed, solo, th = thg; then the XX_SPEC_TH /
+  // XX_SPEC_THG overrides) — the binding calls it when it makes the loop (mtp.cc)
+  static void spec_rule_init(Spec& sp);
   // after a prompt's last step (spec_begin): the drafter over that step's rows of q's slot — rows row0 … row0 + n − 1
   // at positions q.pos − n …, the token after each next[0 … n − 2] then q.last — and its first drafts
   void draft_first(SpecSeq& q, int row0, const std::vector<int>& next);
   // after a prompt chunk (fill): the drafter's caches for the chunk's rows of its one sequence (row j: the token after
   // it, next[j]; n = next.size() rows from the step's first row)
   void feed(int slot, int pos0, const std::vector<int>& next);
+  // server.prefill_pack (docs/iface.md §1.3; the binding's packed fill / LAST step): feed() of several sequences in one
+  // head pass — sequence b's rows row0[b] … of the last step at positions pos0[b] …, row j's token next[b][j]; ≤ 8,192
+  // rows in all. Row-wise kernels: each row the caches feed() gives it alone.
+  void feed_seqs(const std::vector<int>& slot, const std::vector<int>& pos0, const std::vector<int>& row0,
+                 const std::vector<std::vector<int>>& next);
+  // draft_first of several sequences (a packed LAST step's, after each one's first token): one head pass over their rows
+  // and one chain — each one's drafts as draft_first gives them alone (row-wise kernels); next[b] as draft_first's
+  void draft_first_seqs(const std::vector<SpecSeq*>& q, const std::vector<int>& row0,
+                        const std::vector<std::vector<int>>& next);
+  // a packed LAST step the binding runs as several steps (more than 8,192 rows): the drafter's hidden rows `rows` of the
+  // last step kept as held rows k0 … (hold_rows), then put back as the step's rows 0 … n − 1 (rows_back) before drafting
+  void hold_rows(const std::vector<int>& rows, int k0);
+  void rows_back(int n);
+  // tests (the packed-read bit check): slot s's cache bytes up to position n — each QSA layer's K‖V, raw indexer keys
+  // and complete compressed keys (the MTP head's layer too), the GDN states (S + conv tail), the PLE window — as
+  // (device address, bytes) pieces, in that order
+  std::vector<std::pair<const void*, size_t>> slot_bytes(int s, long n) const;
 
   // P146 prefix checkpoints (core/cache.h; the drafter's caches are kinds of the same Caches)
   bool ckpt_on() const { return cache_->ckpt_on(); }
@@ -96,6 +117,16 @@ class Engine {
   int ckpt_slot(int id) const { return cache_->ckpt_slot(id); }
   size_t ckpt_need(long q) const { return cache_->ckpt_need(q); }
   size_t ckpt_chunks(int id) const { return cache_->ckpt_chunks(id); }
+  // server.checkpoint_inside (the binding's fill_ckpt): the next step — a prompt piece of slot's sequence alone — also
+  // saves the slot's state at d = `at` rounded down to kIdxRatio (no open compressed indexer row, the MTP head's layer
+  // too) into buffer id, when d lies in its rows' positions [max(1, p0), end); ckpt_inside_done() after it: d, or −1
+  // (buffer id empty). ckpt_save at d before the step's kernels; then the step writes the state at d into the buffer
+  // itself: the GDN core and PLE apply calls holding row d − p0 split there (their rows give the same bits however a
+  // sequence's rows are split over calls), the GDN states (S + conv tail) and the PLE window copied between the two
+  // pieces (ci_begin, ci_at, ci_copy); the positional rows below d stay where they are — the bytes a fill ending at d
+  // leaves, so a restore there reads on as the cold read (the drafter's rows below d were fed with the same tokens).
+  void ckpt_inside(int slot, long at, int id) { ci_req_ = CiReq{slot, at, id}, ci_done_ = -1; }
+  long ckpt_inside_done() const { return ci_done_; }
   // P125: the pool after the warm-up — min over both ranks of (MemAvailable + the pool it holds) − reserve (rank 0 also
   // − rank0_gib), at most max_gib (0: no cap) → chunks
   size_t kv_pool_init(double reserve_gib, double rank0_gib, double max_gib);
@@ -214,6 +245,9 @@ class Engine {
   // the step (host)
   int M_ = 0, B_ = 0, R_ = 0, maxp_ = 0, n_media_ = 0;
   bool all_ = false, verify_ = false, p20_ = false, vp20_ = false, sparse_ = false, pen_ = false;
+  bool a4_ = false;            // P4300: this step's routed experts W4A4 (its rows are prompt rows)
+  bool lanes_on_ = false;      // this step runs the lanes plan (P260)
+  std::vector<char> moe_def_;  // P4502: per layer instance, its moe op left the combine to moe.comb (host, this step)
   const int* rp_ = nullptr;    // d_rp_ when a sequence has RoPE positions, else null
   std::vector<int> ids_, pos_, slot_, ss_, lmax_;
   std::vector<std::vector<int>> hist_;  // token history per slot (PLE n-gram predecessors)
@@ -223,10 +257,25 @@ class Engine {
   std::vector<const bf16*> memb_;
   struct Kept { int slot, pos0, n, row; };   // the last commit's kept rows (the next draft's first pass)
   std::vector<Kept> kept_;
+  bf16* xh_ = nullptr;  // hold_rows: [slots][10240] (made at the first use)
 
   struct View;  // one kernel call's rows and sequence views (model.cc)
   template <class F>
   void calls(const PCtx& c, F f);
+  // server.checkpoint_inside (ckpt_inside): the request for the next step; this step's save — buffer ci_id_ (−1: none)
+  // of slot ci_slot_ at step row ci_row_ (> 0), inside the call of rows [ci_lo_, ci_hi_); the two pieces' seq_start
+  // {0, ci_row_ − ci_lo_}, {0, ci_hi_ − ci_row_} at d_lseq_ + 4 / + 6
+  struct CiReq {
+    int slot = -1;
+    long at = 0;
+    int id = -1;
+  };
+  CiReq ci_req_;
+  long ci_done_ = -1;
+  int ci_id_ = -1, ci_slot_ = -1, ci_row_ = 0, ci_lo_ = 0, ci_hi_ = 0;
+  void ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot, bool prompt, bool verify);
+  bool ci_at(const View& v) const;               // this call of a causal state op holds the saved row
+  void ci_copy(int kind, int layer, cudaStream_t s);  // the slot's live state page → the buffer's
   void build_program();
   GdnState** d_fst_ = nullptr;  // a replay's pointers [36 · B] and row counts [B]
   GdnRec** d_frec_ = nullptr;
@@ -247,8 +296,9 @@ class Engine {
   void mtp_upload();
   void mtp_pass(const std::vector<int>& pos, const std::vector<int>& slot, const std::vector<int>& seq,
                 const std::vector<int>& src, const std::vector<int>* ids, int src_kind, bool sparse);
-  void draft(const std::vector<SpecSeq*>& q, const std::vector<int>& row0, const std::vector<std::vector<int>>& next);
-  bool chain(const std::vector<SpecSeq*>& q, const std::vector<int>& nd, int k, bool sp);
+  void draft(const std::vector<SpecSeq*>& q, const std::vector<int>& row0, const std::vector<std::vector<int>>& next,
+             bool first = false);
+  bool chain(const std::vector<SpecSeq*>& q, const std::vector<int>& nd, const std::vector<char>& rule, int k, bool sp);
 };
 
 }  // namespace q38

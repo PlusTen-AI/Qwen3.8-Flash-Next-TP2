@@ -5,6 +5,7 @@
 
 #include <map>
 #include <memory>
+#include <tuple>
 
 #include "kernels/moe/moe.h"
 #include "core/log.h"
@@ -33,7 +34,7 @@ void free_(int h) {
 
 // v [M,2560] bf16 cuda → (out, topk ids [M,10], topk w [M,10], logits [M,512], routed, shared [M,2560], h_shared [M,320]
 // fragment order, distinct experts)
-std::vector<torch::Tensor> forward(int h, torch::Tensor v) {
+std::vector<torch::Tensor> forward(int h, torch::Tensor v, bool a4) {
   TORCH_CHECK(v.is_cuda() && v.dtype() == torch::kBFloat16 && v.dim() == 2 && v.size(1) == q38::kHidden && v.is_contiguous());
   const int M = v.size(0);
   auto o = v.options();
@@ -49,8 +50,58 @@ std::vector<torch::Tensor> forward(int h, torch::Tensor v) {
   d.h_shared = reinterpret_cast<q38::bf16*>(hsh.data_ptr());
   d.n_experts = nu.data_ptr<int>();
   q38::moe_forward_dbg(Hs.at(h), reinterpret_cast<const q38::bf16*>(v.data_ptr()), reinterpret_cast<q38::bf16*>(out.data_ptr()),
-                       M, ids.data_ptr<int>(), tw.data_ptr<float>(), d, at::cuda::getCurrentCUDAStream());
+                       M, ids.data_ptr<int>(), tw.data_ptr<float>(), d, at::cuda::getCurrentCUDAStream(), a4);
   return {out, ids, tw, logits, routed, shared, hsh, nu};
+}
+
+// P4300 moe_pf_a4: the layer's A4 scales (g1, [512, 4] fp32 CPU: α_gate, α_up, g2, α_down), the last A4 call's
+// quantized activations (copies; M rows, 10·M pairs): x codes [M, 1280] u8, x scales [M, 40] int32 (u32 words), h codes
+// [P, 160] u8, h scales [P, 8] int32, the row of each pair [P] int32; the position → k map of a 16-group
+std::tuple<double, torch::Tensor> a4_scales(int h) {
+  auto t = torch::empty({q38::kExperts, 4}, torch::kFloat32);
+  float g1 = 0.f;
+  q38::moe_a4_scales(Hs.at(h), &g1, t.data_ptr<float>());
+  return {double(g1), t};
+}
+std::vector<torch::Tensor> a4_last(int M) {
+  const uint8_t *xq, *hq;
+  const uint32_t *xs, *hs;
+  const int *utok, *meta;
+  q38::moe_a4_last(&xq, &xs, &hq, &hs, &utok, &meta);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const int64_t P = int64_t(M) * q38::kTopK;
+  auto o = torch::TensorOptions().device(torch::kCUDA);
+  auto cx = torch::empty({M, q38::kHidden / 2}, o.dtype(torch::kUInt8)), sx = torch::empty({M, q38::kHidden / 64}, o.dtype(torch::kInt32));
+  auto ch = torch::empty({P, 160}, o.dtype(torch::kUInt8)), sh = torch::empty({P, 8}, o.dtype(torch::kInt32));
+  auto ut = torch::empty({P}, o.dtype(torch::kInt32));
+  CUDA_CHECK(cudaMemcpy(cx.data_ptr(), xq, cx.numel(), cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(sx.data_ptr(), xs, sx.numel() * 4, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(ch.data_ptr(), hq, ch.numel(), cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(sh.data_ptr(), hs, sh.numel() * 4, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(ut.data_ptr(), utok, ut.numel() * 4, cudaMemcpyDeviceToDevice));
+  return {cx, sx, ch, sh, ut};
+}
+std::vector<int> a4_perm() {
+  std::vector<int> p(16);
+  for (int i = 0; i < 16; i++) p[i] = q38::moe_a4_perm(i);
+  return p;
+}
+
+// P4301 / P4502: the workspace's rows (before the first upload); a deferred call (no combine) then moe_combine over the
+// row ranges [cuts[i], cuts[i + 1]) → out
+void reserve_rows(int rows) { q38::moe_reserve_rows(rows); }
+int rows() { return q38::moe_rows(); }
+long long ws_bytes() { return (long long)q38::moe_ws_bytes(); }
+torch::Tensor forward_defer(int h, torch::Tensor v, bool a4, std::vector<int> cuts) {
+  TORCH_CHECK(v.is_cuda() && v.dtype() == torch::kBFloat16 && v.dim() == 2 && v.size(1) == q38::kHidden && v.is_contiguous());
+  const int M = v.size(0);
+  TORCH_CHECK(cuts.size() >= 2 && cuts.front() == 0 && cuts.back() == M);
+  auto out = torch::empty({M, q38::kHidden}, v.options());
+  auto s = at::cuda::getCurrentCUDAStream();
+  auto* o = reinterpret_cast<q38::bf16*>(out.data_ptr());
+  q38::moe_forward(Hs.at(h), reinterpret_cast<const q38::bf16*>(v.data_ptr()), o, M, nullptr, nullptr, s, a4, true);
+  for (size_t i = 0; i + 1 < cuts.size(); i++) q38::moe_combine(Hs.at(h), o, cuts[i], cuts[i + 1] - cuts[i], s);
+  return out;
 }
 
 // production entry point only (no debug outputs)
@@ -72,7 +123,7 @@ torch::Tensor silu_mul(torch::Tensor gu) {
 
 // One CUDA graph = one moe_forward per handle in `hs` (inputs vs[i]); returns the best of `reps` graph replays
 // (each `iters` launches) in µs per graph.
-double bench(std::vector<int> hs, std::vector<torch::Tensor> vs, int iters, int reps) {
+double bench(std::vector<int> hs, std::vector<torch::Tensor> vs, int iters, int reps, bool a4) {
   cudaStream_t s;
   CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
   std::vector<torch::Tensor> outs;
@@ -80,7 +131,7 @@ double bench(std::vector<int> hs, std::vector<torch::Tensor> vs, int iters, int 
   auto run = [&] {
     for (size_t i = 0; i < hs.size(); i++)
       q38::moe_forward(Hs.at(hs[i]), reinterpret_cast<const q38::bf16*>(vs[i].data_ptr()),
-                       reinterpret_cast<q38::bf16*>(outs[i].data_ptr()), vs[i].size(0), nullptr, nullptr, s);
+                       reinterpret_cast<q38::bf16*>(outs[i].data_ptr()), vs[i].size(0), nullptr, nullptr, s, a4);
   };
   run();
   CUDA_CHECK(cudaStreamSynchronize(s));
@@ -113,12 +164,12 @@ double bench(std::vector<int> hs, std::vector<torch::Tensor> vs, int iters, int 
 }
 
 // large-M call timed per launch (ms): router, top-k, scan, place, routed up, routed down + shared up, shared down + combine
-std::vector<double> prof(int h, torch::Tensor v) {
+std::vector<double> prof(int h, torch::Tensor v, bool a4) {
   const int M = v.size(0);
   auto out = torch::empty({M, q38::kHidden}, v.options());
   float ms[7];
   q38::moe_forward_prof(Hs.at(h), reinterpret_cast<const q38::bf16*>(v.data_ptr()), reinterpret_cast<q38::bf16*>(out.data_ptr()),
-                        M, ms, at::cuda::getCurrentCUDAStream());
+                        M, ms, at::cuda::getCurrentCUDAStream(), a4);
   return std::vector<double>(ms, ms + 7);
 }
 
@@ -212,12 +263,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("open", &open);
   m.def("upload", &upload);
   m.def("free", &free_);
-  m.def("forward", &forward);
+  m.def("forward", &forward, py::arg("h"), py::arg("v"), py::arg("a4") = false);
   m.def("forward_plain", &forward_plain);
   m.def("silu_mul", &silu_mul);
-  m.def("bench", &bench);
+  m.def("bench", &bench, py::arg("hs"), py::arg("vs"), py::arg("iters"), py::arg("reps"), py::arg("a4") = false);
   m.def("frag_perm", &frag_perm);
-  m.def("prof", &prof);
+  m.def("prof", &prof, py::arg("h"), py::arg("v"), py::arg("a4") = false);
+  m.def("a4_scales", &a4_scales);
+  m.def("a4_last", &a4_last);
+  m.def("a4_perm", &a4_perm);
+  m.def("reserve_rows", &reserve_rows);
+  m.def("rows", &rows);
+  m.def("ws_bytes", &ws_bytes);
+  m.def("forward_defer", &forward_defer);
   m.def("patch_set", &patch_set);
   m.def("patch_on", &patch_on);
   m.def("upload_mtp", &upload_mtp);

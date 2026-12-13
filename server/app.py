@@ -1,6 +1,6 @@
 """OpenAI-compatible HTTP front (rank 0), shaped like vLLM's: /v1/models, /v1/chat/completions, /v1/completions,
 /health. Sampling: request value → generation_config default → OpenAI default (vLLM's priority). Streaming is SSE with
-reasoning / content / tool_calls deltas, opened by the role chunk when the first token is generated (vLLM's: with
+reasoning_content / content / tool_calls deltas, opened by the role chunk when the first token is generated (vLLM's: with
 the engine's first output — not before the prefill; a reply whose first tokens the parser hides still marks its first
 token); `stream_options.include_usage` adds a usage chunk (completion_tokens = every generated token: hidden ones and
 the end token too, as vLLM); usage carries prompt_tokens_details.cached_tokens (prefix reuse: the prompt tokens not read
@@ -485,6 +485,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
     @app.post("/v1/chat/completions")
     async def chat_completions(req: Request):
         th = [time.time()]  # timing marks (results/serve/timing.log): handler start, body read, parsed, rendered, encoded
+        arr = sched.arrive()  # (server.prefill_gather_ms: prompts on their way join the first read; Req.arr clears it)
         raw = await req.body()
         th.append(time.time())
         try:
@@ -520,7 +521,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                                  "thinking_token_budget", budget)
             if budget is None:
                 budget = think_cfg.get(f"budget_{level}", 0) or None if thinking else None
-            extra = {"th": th, "n_prompt": n_prompt}
+            extra = {"th": th, "n_prompt": n_prompt, "arr": arr}
             if force:
                 extra["force"], extra["prefix_out"] = (None, force) if not thinking else (force, None)
                 if guide is not None:  # P808: the rest of the call under its grammar (the matcher took the opening)
@@ -599,8 +600,8 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                         if r.t_sse is None:
                             r.t_sse = time.time()
                             timing(r)
-                        if show_reasoning:  # vLLM's one output key (`reasoning_content` is an input name only)
-                            yield f"data: {json.dumps(chunk({'reasoning': v}), ensure_ascii=False)}\n\n"
+                        if show_reasoning:  # vLLM 0.32 names it `reasoning`; older clients read `reasoning_content`
+                            yield f"data: {json.dumps(chunk({'reasoning': v, 'reasoning_content': v}), ensure_ascii=False)}\n\n"
                     elif kind == "content":
                         if r.t_sse is None:
                             r.t_sse = time.time()
@@ -637,7 +638,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
         if r.cancelled and fin != "stop":
             return err(499, "client closed request")
         rs = (reasoning or None) if show_reasoning else None
-        msg = {"role": "assistant", "content": content or (None if calls else ""), "reasoning": rs}
+        msg = {"role": "assistant", "content": content or (None if calls else ""), "reasoning": rs, "reasoning_content": rs}
         if calls:
             msg["tool_calls"], fin = calls, ("tool_calls" if fin == "stop" and tc != "named" else fin)
         if tc in ("required", "named"):
@@ -647,6 +648,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
 
     @app.post("/v1/completions")
     async def completions(req: Request):
+        arr = sched.arrive()  # (as the chat endpoint's)
         try:
             b = await parse(await req.body())
         except ValueError as e:
@@ -660,7 +662,7 @@ def build(chat, sched, served, ctx, think_cfg=None, default_max=0, guide=None):
                 attrs = {"lp": max(want[0] or 0, want[1] or 0, 1 if want[0] is not None else 0),
                          "lp_gen": want[0] is not None,
                          "lp_fields": tuple(k for k, v in zip(("logprobs", "prompt_logprobs"), want) if v is not None)}
-            r, q = submit(prompt, b, "completion", **attrs)
+            r, q = submit(prompt, b, "completion", arr=arr, **attrs)
         except (ValueError, KeyError, TypeError) as e:
             return err(400, str(e), getattr(e, "param", None))
         cid, created = f"cmpl-{uuid.uuid4().hex}", int(time.time())
