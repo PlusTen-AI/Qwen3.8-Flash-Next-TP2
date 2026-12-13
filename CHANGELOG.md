@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.6.18 — 2026-12-13
+- common: prompt-end prefix checkpoints make room in a full pool (warm long prompts reuse len − 1 again); chunk-end checkpoints thinned; /metrics prefix_ckpt counters
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.6.17 — 2026-12-13
 - prefill: the prompt rows' routed experts run W4A4, the checkpoint's own label (modelopt NVFP4 with stored input scales), as NVIDIA's serving recipe for this checkpoint runs prefill (A4 prefill, A16 decode): x and h quantized to NVFP4 by its rule (one FC1 input global scale a layer = 1 / the widest expert's gate / up input scale, h per expert by its down input scale, e4m3 group scales of 16), `mma kind::mxf4nvf4`, the stored weights read as they are (P4300 `moe_pf_a4`, on). Decode, verify and forced rows stay W4A16. Not a same-bits patch: a prompt row no longer has decode's bits for the same token, but a prompt has the same bits however it is cut into steps, packed or continued from a checkpoint. Chunk at 0: 8,192 / 16,384 rows 1,621 / 3,125 → 1,569 / 3,001 ms; the 640K needle 30 / 30 (cold read 132.7 s)
 - prefill: the HC modules run on each rank's half of a lane's rows (P261 `pf_sp`, on): the all-reduces after the embedding, out_proj / o_proj and the MoE become reduce-scatters and the block inputs are all-gathered, those gathers over the RDMA transport (P716 `rows_rdma`, on) — same bits; chunk at 0: 8,192 rows 1,620 → 1,516 ms, 16,384 rows 3,133 → 2,922 ms. The first lane takes an even row count and an odd step's last lane runs sequence parallel too (odd fills, about half of all prompts' last fill, ran without P261): 8,191 / 4,098 / 2,999-row fills 1,588 / 871 / 674 → 1,471 / 784 / 583 ms, same bits
