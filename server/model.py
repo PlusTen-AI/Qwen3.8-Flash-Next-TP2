@@ -17,9 +17,14 @@ YARN_BASE = 262144
 # ranks the engine builds for (its model code splits heads / vocabulary in halves)
 WORLDS = (2,)
 
-# the checkpoint's MTP layer, chained: decode.drafts drafts a round (0.1.7's server.draft_depth), 1 … 15 (the GDN layers'
-# 16 verify rows of a sequence); the binding verifies min(drafts, cap − 1) of them and leaves as many new ones
-DRAFTS = 4
+# the checkpoint's MTP layer, chained: decode.drafts drafts a round at most (0.1.7's server.draft_depth), 1 … 15 (the GDN
+# layers' 16 verify rows of a sequence). P684 spec_adapt (engine/src/model/mtp.cc): a round of ≤ 2 sequences drafts
+# each sequence's chain until the product of its drafts' own probabilities falls below the rule's threshold (0.40 a
+# draft; greedy ones too, P809 — one rule for every temperature), up to decode.drafts (13); rounds of ≥ 3 sequences and
+# a request's first drafts SPEC_FIXED (4). The binding verifies min(drafts, cap − 1) of them (a sampled sequence's drawn
+# drafts all, the cap cutting what it emits) and leaves as many new ones.
+DRAFTS = 13
+SPEC_FIXED = 4     # (the engine's SpecRule.fixed — model/mtp.cc kRuleFixed; the start line's words below)
 DRAFTS_RANGE = (1, 15)
 DRAFTER = "mtp"
 VERIFY_ROWS = 16   # rows of one sequence in a verify step at most (kGdnRecRows): decode.copy_rows ≤ 16
@@ -29,8 +34,16 @@ INIT_CALLS = ()    # (the MTP head is made at init: cfg.draft)
 
 
 def draft_args(S):
-    """draft_init's args: the drafts a round (decode.drafts). S None (tests): the binding's default (4)."""
+    """draft_init's args: the drafts a round at most (decode.drafts). S None (tests): the binding's default (init's)."""
     return {} if S is None else {"depth": int(S["decode"].get("drafts", DRAFTS))}
+
+
+def verify_note(S):
+    """the start line's words for how a round's drafts are verified (main.py)"""
+    nd, pt = int(S["decode"].get("drafts", DRAFTS)), S.get("patches", {})
+    if not pt.get("spec_adapt", True):
+        return "every one verified"
+    return f"rounds of ≤ 2 sequences by the stopping rule up to {nd} (P684), more sequences {min(nd, SPEC_FIXED)}"
 
 
 def init_extra(S):

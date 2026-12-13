@@ -49,20 +49,29 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.6.16** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.17** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
-The weights run as stored: NVFP4 / MXFP8 weights, bf16 activations and KV cache, fp32 recurrent state and logits.
+The weights run as stored, at the precision NVIDIA's own serving recipe for this checkpoint runs them:
+
+| tensors | prompt rows (prefill) | decode, verify, forced tokens |
+| --- | --- | --- |
+| routed experts (NVFP4) | W4A4: activations quantized to NVFP4 by the checkpoint's input scales | W4A16: bf16 activations |
+| attention, shared experts (MXFP8) | W8A16 | W8A16 |
+| HC, router, embedding, lm_head, norms (bf16) | bf16 | bf16 |
+| KV cache · recurrent state · logits | bf16 · fp32 · fp32 | bf16 · fp32 · fp32 |
+
 Rank 0 serves the API; rank 1 follows its steps.
 
-- **Lossless.** The checkpoint's own precision everywhere, no extra quantization. MTP speculative decoding uses exact
-  acceptance: the output distribution is unchanged.
+- **Lossless.** The checkpoint's own precision everywhere (NVFP4 is W4A4 by its label; decode keeps bf16
+  activations, as NVIDIA serves it), no extra quantization. MTP speculative decoding uses exact acceptance: the output
+  distribution is unchanged.
 - **Deterministic and batch-invariant.** Greedy gives the same text alone or in a batch; a seed gives the same text
   when sent again (in a batch, the same distribution); read cold or continued from the cache alike.
 - **Long context.** 640K tokens a request by default (YaRN ×4; up to 1,048,576 by setting). The caches of all
   requests come from one memory pool (about 2.1M tokens on the pair) and requests are admitted by it, so a full machine
   never stops the server. A long prompt being read shares the prefill: a short prompt cuts in and gets its first token
-  within one chunk's time.
+  within one chunk's time; prompts that arrive together are read together, each with the bits it has alone.
 - **Agent-ready.** Chat template, reasoning and tool-call parsing shaped like vLLM 0.32's serving of this checkpoint;
   thinking with effort levels and budgets; tool calls streamed as vLLM streams them; prefix reuse across turns and
   across requests that share a text at the same time.
@@ -81,14 +90,18 @@ cable between the two machines:
 - **Fewer bytes per decode step, the same bits**: lossless 12-bit copies of bf16 weights and a lossless 4-bit copy of
   the experts' block scales, read by the decode kernels in place of the originals.
 - **Two-rail RDMA all-reduce** over both halves of the ConnectX-7 port (one-sided writes and a CPU proxy, no SMs);
-  in prefill the all-reduces run under the compute of the other half of the chunk.
+  in prefill the collectives run under the compute of the other half of the chunk, and each rank runs the HC modules
+  for its own half of the rows.
 - **MTP speculative decoding** with the checkpoint's own MTP head and block verification (Sun et al. 2024): more tokens
-  a round, the same output distribution.
+  a round, the same output distribution. With one or two requests decoding, each chains up to 13 drafts and stops
+  where the drafts' own probabilities fall; more requests take 4 a round. A reply that repeats its history (a file
+  rewritten with an edit) verifies the copied text instead, also beside other requests.
 - **One KV pool and prefix checkpoints** shared by all requests, so an agent's next turn and parallel requests over the
   same text are not read again.
 
-Left out: `logprobs`, `n` > 1, `logit_bias` and guided decoding (`response_format`) are refused with a 400 rather than
-ignored.
+Left out: log-probabilities of generated tokens, `n` > 1, `logit_bias` and guided decoding (`response_format`) are
+refused with a 400 rather than ignored (the prompt's log-probabilities on `/v1/completions` are served: `echo` +
+`logprobs`, `prompt_logprobs`).
 
 ## Performance
 
@@ -146,14 +159,19 @@ reused)
   stages below hold the bits since); images and videos the same way; the chat template's prompt tokens exactly the
   reference's ([server/check_chat.py](server/check_chat.py)).
 - **Every speed patch, on against off, bitwise** ([engine/tests/patch_check.py](engine/tests/patch_check.py)): logits
-  of prefill and decode steps.
+  of prefill and decode steps. Two kinds of patch are not same-bits by design and stay on in the base: P4300 (prompt
+  rows' experts W4A4, the checkpoint's label) and P684 / P809 (how many drafts a round verifies).
 - **1.2.0 against 0.1.7** (the engine's golden stages, recorded from 0.1.7): the same bits in all 15 — long prefill
-  chunks, decode, multi-row steps, MTP and copy rounds, sampled and batched tokens.
+  chunks, decode, multi-row steps, MTP and copy rounds, sampled and batched tokens. 1.6.17 records new stages for the
+  W4A4 prompt rows and the drafting rule; with those three patches off, all 15 are still the earlier record's.
+- **Prompts read together are prompts read alone**: each packed prompt's first-token logits, first drafts, caches and
+  the step after, bitwise; so is a prompt cut into chunks, pieces or steps of any size.
 - **Speculative decoding is plain decoding**: greedy MTP rounds give plain greedy's tokens with the fp32 logits rows
   bitwise; a seed gives the same tokens alone and in a batch (checked through 1.1.0 by the engine's own spec_check;
   since the engine runs on the common frame, its rounds are core/spec's and the golden stages above carry them).
 - **Cache reuse is a cold read** ([engine/tests/patch_check.py](engine/tests/patch_check.py)'s checkpoint stage): a
-  prompt continued from a prefix checkpoint gives the same bits as reading it whole.
+  prompt continued from a prefix checkpoint gives the same bits as reading it whole, a checkpoint saved inside a
+  prefill step too.
 - **Streamed tool calls against vLLM's own streaming path**, step by step ([server/check_stream.py](server/check_stream.py)),
   and the API against vLLM's behaviour ([checks/api_parity.py](checks/api_parity.py)).
 - **The running server** ([checks/](checks/)): API paths, the same text for a seed sent twice and for greedy alone and four at once, reuse across
@@ -284,7 +302,7 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
 | `paths.worker_repo` | same as the head | Where the repo is copied on the worker |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port (`server.host` 0.0.0.0); with a key, `/v1/*` needs `Authorization: Bearer <key>` |
 | `server.served_name` | `Qwen/Qwen3.8-Flash-Next` | The model name in the API |
-| `server.slots` | `8` | Requests served at the same time; `slots × (drafts + 1)` ≤ 128 (16 at 4 drafts) |
+| `server.slots` | `8` | Requests served at the same time (1 … 16); the engine keeps logits for `slots × (drafts + 1)` rows |
 | `server.context` | `655360` | Tokens a request (prompt + output); up to 1,048,576 (needs `model.yarn_factor` 4) |
 | `server.max_tokens` | `131072` | Reply tokens of a request that sends no `max_tokens` (0 = all the room left); a request's own value wins |
 | `server.chunk` | `16384` | Prompt rows a prefill step |
@@ -292,11 +310,14 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
 | `server.memory_free_gib`, `server.kv_pool_gib` | `15`, `0` | Memory left free on each machine after the pool; a cap on the pool (0 = all the room) |
 | `server.output_reserve` | `32768` | Output tokens a request is admitted with when `max_tokens` is larger or absent |
 | `server.checkpoints`, `checkpoint_every` | `128`, `8192` | Prefix checkpoints shared by all slots, and how often a prefill takes one (see above) |
-| `decode.drafts` (was `server.draft_depth`) | `4` | MTP drafts a round (1 … 15) |
+| `server.checkpoint_inside` | `true` | A checkpoint that falls inside a prompt step is saved by that step (its recurrent states copied at the point) instead of the step ending there; the same output |
+| `server.prefill_pack`, `prefill_gather_ms` | `true`, `30` | Prompts waiting at the same time share prefill steps (each with the bits it has alone); a burst's first prompt waits up to this many ms for the others still being tokenized |
+| `decode.drafts` (was `server.draft_depth`) | `13` | MTP drafts a round at most (1 … 15): a round of one or two requests chains up to this many, each stopped where its drafts' own probabilities fall (P684); rounds of more requests and a request's first drafts take 4 |
 | `server.drain_seconds` | `30` | Time running requests get on stop |
 | `server.plain_specials` | `true` | Special-token text a client wrote stays text (see API) |
 | `server.max_media_tokens` | `0` | A request's image / video tokens at most, counted on the expanded prompt (more: 400); 0 = only `vision.max_media_tokens` below |
-| `decode.copy` | `true` | Copy rounds (P168): a request decoding alone whose reply repeats text of its history verifies that text's continuation instead of the MTP drafts — greedy: the same tokens; sampled: the same distribution |
+| `decode.copy` | `true` | Copy rounds (P168): a request whose reply repeats text of its history verifies that text's continuation instead of the MTP drafts — greedy: the same tokens; sampled: the same distribution |
+| `decode.copy_shared` | `true` | Copies also in rounds of several requests (in place of that request's MTP drafts, beside the others'); off = only a request decoding alone |
 | `decode.copy_rows` / `copy_match` | `16` / `8` | Verify rows of a copy round at most (2 … 16, the GDN verify records); tokens the reply must repeat before a copy is tried |
 | `model.yarn_factor` | `4.0` | YaRN factor of the attention layers' RoPE (≤ 1 = off, the checkpoint's own 262,144 positions); `server.context` ≤ 262,144 × factor |
 | `model.yarn_ramp` | `262144` | Length the YaRN correction range is computed from (262,144 as HF transformers; vLLM's M-RoPE uses the window — in our needle runs that missed 2 of 30 at 512K) |
@@ -397,7 +418,7 @@ when ready), `/metrics` (Prometheus, vLLM's names for requests and speculative d
 vLLM 0.32's serving of this model (the reference deployment). A request that sends no sampling fields gets the
 checkpoint's `generation_config.json` (T 1.0, top_k 20, top_p 0.95).
 
-**Thinking.** On by default; the answer carries `reasoning` and `content`, and
+**Thinking.** On by default; the answer carries `reasoning` (also as `reasoning_content`) and `content`, and
 `include_reasoning: false` returns the reasoning as null. Any of these forms is understood, and the template and the
 output parser always see the same decision: `reasoning_effort` (wins over `chat_template_kwargs.reasoning_effort`, as
 in vLLM), `chat_template_kwargs: {"enable_thinking", "reasoning_effort"}`, `reasoning: {"enabled", "effort"}`,
@@ -480,10 +501,12 @@ name both, a picture sent again to be reused from the cache and another picture 
 
 ## Engine patches
 
-[engine/src/model/patches.def](engine/src/model/patches.def) lists 49 numbered patches, one line each, 41 on by
+[engine/src/model/patches.def](engine/src/model/patches.def) lists 56 numbered patches, one line each, 48 on by
 default (125 is the server's KV pool switch). The base implementation always stays; a patch adds a variant and has an
-off switch. A patch that changes arithmetic must be bitwise equal to the base (patch_check); the MTP ones (801, 16)
-change only the drafts or how many are kept, never the output distribution. Numbers are one list across the plus
+off switch. A patch that changes arithmetic must be bitwise equal to the base (patch_check), except P4300, which runs
+the prompt rows' experts at the checkpoint's W4A4 label (a prompt row then has the same bits however the prompt is
+cut, not decode's bits); the MTP ones (801, 16, 684, 809) change only the drafts or how many are kept, never the output
+distribution. Numbers are one list across the plus
 engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s); each renumbered line of
 patches.def ends with its earlier number (was P…); P2606 `route_cta48`, P075 `ar_lanes` and P260 `pf_lanes` still take
 their earlier names `route_fast`, `ar_split_attn` and `ar_overlap`.
@@ -491,15 +514,18 @@ their earlier names `route_fast`, `ar_split_attn` and `ar_overlap`.
 | Patches | What they do |
 | --- | --- |
 | 1, 75, 260, 672, 673 | Every bf16 all-reduce over two-rail RDMA; in prefill, a chunk in two lanes of the common frame, each lane's all-reduces hidden under the other's compute |
+| 261, 716 | Prefill: each rank runs the HC modules on its half of a lane's rows (reduce-scatters and row gathers in place of the all-reduces, the same sums), the row gathers over the RDMA transport |
+| 4300, 4301, 4502 | Prefill MoE: prompt rows' routed experts W4A4 (the checkpoint's label, NVIDIA's prefill recipe); a 16K chunk's MoE as one call (each expert's weights read once a chunk); its shared down and combine lane by lane, each lane's all-reduce after its rows |
 | 61, 76, 77, 79, 98, 114, 115, 118–120, 131, 133, 165, 670, 671, 708, 709, 772, 773 | The common layer's linears and all-reduce: decode linears as programmatic dependents in Qwen's order (P773), one- / two-warp small-step kernels, paired and grouped launches, split prefill linears; an 8192-row lane's all-reduce in one call, posted flag WRITEs, host sequence numbers, 1–2 MiB all-reduces by the fused path, the call count through graph replays, the ring's bulk calls (off here: P076, P098, P120, P131, P133, P708, P709, P772) |
 | 4, 2119, 2120, 2414, 2503, 2714 | Prefill: HC combine fused into the down pass, faster large GEMM tiles, a shorter GDN recurrence path, the QSA indexer's exact top-512 without a full score buffer (at long context each rank selects half the rows), faster MoE down stores |
 | 16, 801, 2504, 3002 | MTP: drafts read a quantized copy of lm_head, block verification, the GDN commit inside the next verify step, head passes on the last row only |
+| 684, 809 | MTP: rounds of one or two requests chain up to `decode.drafts` (13), each chain stopped by its drafts' own probabilities — one rule for sampled and greedy requests |
 | 13, 1200, 2415, 2605 | Decode: lossless 12-bit copies of bf16 weights (HC, linears, router) and a 4-bit copy of the experts' scales |
 | 2300, 2416, 2606 | Decode: HC reads its weights while the all-reduce before it finishes, QSA attention and merge in one kernel at long context, a faster router |
 | 19 | Verify, copy rounds and drafts from each vocabulary half's top-64 candidates instead of full logits rows (the same tokens) |
-| 125, 146 | The KV pool: all requests' caches in one pool of 2 MiB chunks (`patches.kv_pool`, 0.1.7's `server.kv_pool`); prefix checkpoints in it |
+| 125, 146 | The KV pool: all requests' caches in one pool of 2 MiB chunks (`patches.kv_pool`, 0.1.7's `server.kv_pool`); prefix checkpoints in it (with `server.checkpoint_inside`, saved inside a prompt step) |
 | 201, 380, 383 | Decode: the verify step and the MTP head passes from CUDA graphs (host inputs as one pinned copy, a round syncs only for the accept and the drafts; the verify graph in two parts so its launch hides under the GPU); the step's remaining plain launches as programmatic dependents |
-| 168 | Copy rounds (core/spec copy rounds; the server uses them with `decode.copy`, on by default) |
+| 168 | Copy rounds (core/spec copy rounds; the server uses them with `decode.copy`, on by default, and in rounds of several requests with `decode.copy_shared`) |
 | 900 | Kernel choices by shape from the model's measured table (`engine/src/model/tune_table.h`): among candidates with the same bits, the faster tile, warp count or GEMM path; other shapes keep the rule |
 
 ## Layout

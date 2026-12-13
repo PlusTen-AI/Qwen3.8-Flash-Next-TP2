@@ -11,7 +11,9 @@
 #   server.context  13 attention caches × 1,344 B a token on each node (17,472 B); up to 1,048,576 with model.yarn_factor 4
 #   server.checkpoints  each ≈ 55 MiB of the KV pool (a sequence's recurrent state; the positional rows stay where
 #                   they are)
-#   decode.draft    the checkpoint's MTP layer: decode.drafts (4) drafts a round, chained (0.1.7's server.draft_depth)
+#   decode.draft    the checkpoint's MTP layer, chained: decode.drafts (13) drafts a round at most (0.1.7's
+#                   server.draft_depth) — rounds of ≤ 2 sequences stop each chain by the drafts' own probabilities (P684),
+#                   rounds of ≥ 3 and a request's first drafts take 4 (server/model.py)
 
 [paths]
 weights_repo = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
@@ -20,16 +22,32 @@ image = "qwen38-plus"
 
 [server]
 served_name = "Qwen/Qwen3.8-Flash-Next"
-slots = 8               # (a round verifies every decoding slot's last token + drafts in one step: slots × (drafts + 1) ≤ 128 rows)
+slots = 8               # (a round verifies every decoding slot's last token + drafts in one step; the engine keeps logits for slots × (drafts + 1) rows)
 context = 655360        # up to 1,048,576 with model.yarn_factor 4
 chunk = 16384
 memory_free_gib = 15
+# prompts read together share prefill calls (serve.toml server.prefill_pack): a prompt row has the same bits whatever
+# rows share its step (design.md: batch-invariant kernels); the binding feeds each sequence's rows to the MTP head and
+# keeps a LAST step's logit rows per sequence (checked packed vs alone 12-13: first tokens, first drafts, caches)
+prefill_pack = true
+# prompts arriving together read together (serve.toml server.prefill_gather_ms): a burst's first prompt waits ≤ 30 ms
+# for the requests still being tokenized instead of being read alone with the others behind it
+prefill_gather_ms = 30
+# a planned checkpoint inside a prompt fill is saved inside it (serve.toml server.checkpoint_inside; the binding's
+# fill_ckpt, at a multiple of 4 — the compressed indexer keys' groups — the GDN and PLE calls split there, same bits)
+# instead of ending the fill there: a cold prompt's last 1,023 rows no longer run as a step of their own (12-13: first
+# token, server-side, 8K 1.61 → 1.51 s, 2K 0.62 → 0.53 s; bits checked restored-at-the-save + the rest == the whole read)
+checkpoint_inside = true
 # (the KV pool and the memory watch go by MemAvailable here, not MemFree: server/model.py MEM_FIELD — the pool is sized
 # by it and the driver takes page cache back for CUDA memory on GB10)
 
 [decode]
-drafts = 4              # MTP drafts a round (1 … 15)
+drafts = 13             # MTP drafts a round at most (1 … 15): the chain of rounds of ≤ 2 sequences under P684's rule
 copy_rows = 16          # 2 … 16 (the GDN layers record 16 verify rows of a sequence)
+# copy drafts in rounds of several requests too (serve.toml decode.copy_shared; the binding's spec_round_copy): a
+# request whose reply repeats its history verifies the copied tokens in place of its MTP drafts beside the others'
+# (12-13: a file rewritten with one edit, 4 at once, 90 → 172 tok/s a stream; prose / code lanes unchanged)
+copy_shared = true
 
 [model]
 # RoPE scaling (YaRN) of the attention layers: factor (≤ 1 = off: the checkpoint's own 262,144 positions) and the length

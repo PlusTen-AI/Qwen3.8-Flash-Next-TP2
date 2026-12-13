@@ -49,6 +49,9 @@ struct Engine::Mtp {
   uint64_t *seed = nullptr, *ctr = nullptr;  // ctr [kGdnRecRows][slots]: the chain's draws
   int *ids = nullptr, *drafts = nullptr;     // [max_rows] · [slots][kGdnRecRows]
   int *posL = nullptr, *srcL = nullptr, *rpL = nullptr;  // > kGraphRows rows
+  // each draw's own probability (sample_rows' prob; greedy rows under P809 their argmax's at temperature 1) — device
+  // [kGdnRecRows][slots], step i at prb + i·B — and a pinned host copy (P684's decisions, SpecSeq::qp)
+  float *prb = nullptr, *h_prb = nullptr;
   std::vector<int> last;  // after a pass: the row of Xb holding each sequence's next hidden (P3002)
   // the draw keys of the current draft call (sent with every pass of its chain: a pinned copy rewrites the block)
   std::vector<float> h_temp, h_topp, h_minp;

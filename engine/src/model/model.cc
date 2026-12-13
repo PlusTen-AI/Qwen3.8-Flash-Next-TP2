@@ -12,8 +12,10 @@
 // Scheduling (each a patch over the eager plan, the same bits): P201 step_graph (decode path ≤ 128 rows, all logits or
 // one row a sequence, no media rows: a CUDA graph per shape, P383 graph_split parts cut before Q38_GRAPH_SPLIT layers,
 // default 2); P260 pf_lanes (one sequence, ≥ 2048 rows: two lanes, each lane's collectives under the other's compute —
-// P075 ar_lanes tickets; the MoE one call over the chunk up to 8192 rows, lane by lane above). Chunks over 8192 rows
-// without lanes run every call in two halves (a sequence's rows give the same bits however they are split over calls).
+// P075 ar_lanes tickets; the MoE one call over the chunk up to 8192 rows, lane by lane above), with P261 pf_sp the HC
+// ops on this rank's half of each lane (reduce-scatter in, all-gather out: core/program sp; P716 the gathers over RDMA).
+// Chunks over 8192 rows without lanes run every call in two halves (a sequence's rows give the same bits however they
+// are split over calls).
 #include "model/model_impl.h"
 
 #include <algorithm>
@@ -56,6 +58,12 @@ std::vector<double> both_ranks(Comm& c, float v, cudaStream_t s) {
   return {double(h[0]), double(h[1])};
 }
 constexpr long kSlack = 64;  // positions mapped past a reservation (kernels read a tile past a row's own position)
+// the most rows the moe op takes as one call (the lanes' barrier): kCall, or with P4301 the workspace's rows while the
+// lanes' all-reduces are issued lane by lane (P673 or P4502) — read as plans are built and by step()
+int moe_whole_rows() {
+  const bool lanes_ar = patch::on(patch::whole_lanes) || patch::on(patch::moe_comb_lanes);
+  return patch::on(patch::moe_pf16) && lanes_ar ? std::max(kCall, moe_rows()) : kCall;
+}
 POp op(std::string n, std::vector<int> rd, std::vector<int> wr, Rows rows) {
   POp o;
   o.name = std::move(n), o.reads = std::move(rd), o.writes = std::move(wr), o.rows = rows;
@@ -86,6 +94,9 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
     embed_ = dalloc<bf16>(b.size() / 2);
     CUDA_CHECK(cudaMemcpy(embed_, b.data(), b.size(), cudaMemcpyHostToDevice));
   }
+  // P4301 moe_pf16: the large-M MoE workspace for a whole chunk over 8192 rows (one sequence; ≤ 16,384 rows: +~0.5 GB
+  // a rank at 16K) — before the first moe_upload
+  if (patch::on(patch::moe_pf16) && c_.max_rows > kCall) moe_reserve_rows(std::min(c_.max_rows, 2 * kCall));
   for (int i = 0; i < kLayers; i++) {
     auto l = std::make_unique<Layer>();
     const std::string lp = kP + "layers." + std::to_string(i) + ".";
@@ -222,6 +233,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
                    C * (kLoopR * 4 + 64 * 2 + kLoraR * 2 + kExperts * 4 + 640 * 2 + 320 * 2 + kHidden * 2);
   }
   if (c_.mtp) mtp_upload();
+  moe_def_.assign(vl_.size() + 2, 0);
   build_program();
   prog_.init(pc_.get(), s_, {});
   cache_->streams({s_});
@@ -244,7 +256,10 @@ Engine::~Engine() {
   cudaDeviceSynchronize();
   loop_free(lw_);
   graphs_.clear();
-  if (mtp_) mtp_->graphs.clear(), mtp_->si.destroy();
+  if (mtp_) {
+    mtp_->graphs.clear(), mtp_->si.destroy();
+    if (mtp_->h_prb) cudaFreeHost(mtp_->h_prb);
+  }
   prog_.destroy();
   si_.destroy();
   cache_.reset();
@@ -325,6 +340,13 @@ void Engine::build_program() {
   ple_apply_op.causal = true;
   ple_apply_op.run = [=](const PCtx& c) {
     calls(c, [&](const View& v) {
+      if (ci_at(v)) {  // server.checkpoint_inside: the rows before the saved one, the window into the buffer, the rest
+        const int a = ci_row_ - v.r0;
+        if (a) ple_apply(ple_, at(X_, v.r0, kX), at(E_, v.r0, kHidden), d_pc_, d_lseq_ + 4, 1, a, c.s);
+        ci_copy(k_ple_, 0, c.s);
+        ple_apply(ple_, at(X_, ci_row_, kX), at(E_, ci_row_, kHidden), d_pc_, d_lseq_ + 6, 1, v.n - a, c.s);
+        return;
+      }
       ple_apply(ple_, at(X_, v.r0, kX), at(E_, v.r0, kHidden), d_pc_, v.seq, v.B, v.n, c.s);
     });
   };
@@ -380,7 +402,13 @@ void Engine::build_program() {
       bf16* core = at(t2_, v.r0, 3072);
       if (verify_ && p20_) gdn_core_spec_pending(l.gdn, q, ba, core, st, rc, pd, d_npend_, v.seq, v.B, v.n, c.s);
       else if (verify_) gdn_core_spec(l.gdn, q, ba, core, st, rc, v.seq, v.B, v.n, c.s);
-      else gdn_core(l.gdn, q, ba, core, st, v.seq, v.B, v.n, c.s);
+      else if (ci_at(v)) {  // server.checkpoint_inside: the rows before the saved one, the state into the buffer, the rest
+        const int a = ci_row_ - v.r0;
+        if (a) gdn_core(l.gdn, q, ba, core, st, d_lseq_ + 4, 1, a, c.s);
+        ci_copy(k_gdn_, vl_[c.layer].gi, c.s);
+        gdn_core(l.gdn, at(t0_, ci_row_, 8192), at(t1_, ci_row_, 48), at(t2_, ci_row_, 3072), st, d_lseq_ + 6, 1, v.n - a,
+                 c.s);
+      } else gdn_core(l.gdn, q, ba, core, st, v.seq, v.B, v.n, c.s);
     });
   };
   // the attention's output projection (+ the loop's row-split LoRA: this rank's share into its partial before the
@@ -473,15 +501,36 @@ void Engine::build_program() {
   // the experts read their weights once a chunk: one call over the step's rows up to kCall, lane by lane above. The
   // loop's instances (docs/loop.md): router LoRA → the logits' delta in the fused kernel, its shared term off, the
   // shared expert with its LoRA here (this rank's partial, like the fused kernel's), added to the routed partial.
-  POp moe = op("moe", {bV}, {bBO}, Rows::kWhole);
+  // P4301 moe_pf16: one call up to the workspace's rows (16,384: a 16K chunk's experts read their weights once) while
+  // the patch is on and the lanes' all-reduces are issued lane by lane (P673 or P4502: none over 8192 rows).
+  // P4502 moe_comb_lanes (lanes plans, one call over the step's rows, the fused kernels): the call stops after the routed
+  // down and "moe.comb" (below) runs its shared down + combine lane by lane, the all-reduce after each lane's rows.
+  const int bMW = p.buf("moe_ws", nullptr, 0);  // the large-M MoE workspace (y, pair lists, h_s, σ) between the two
+  POp moe = op("moe", {bV}, {bBO, bMW}, Rows::kWhole);
   moe.whole_rows = kCall;
+  moe.whole_rows_at = [] { return moe_whole_rows(); };
   moe.run = [=](const PCtx& c) {
     const Layer& l = *L_[vl_[c.layer].base];
     const LoopLora* lr = vl_[c.layer].lw;
+    moe_def_[c.layer] = 0;
+    // one call over all of the step's rows: over kCall only with P4301 (the workspace sized at load); deferred (P4502)
+    // only in a lanes plan, where moe.comb's lane calls follow this whole call
+    const bool all = c.lane < 0 && c.r0 == 0 && c.n == M_;
+    if (!lr && all && c.n > kCall && c.n <= moe_rows() && patch::on(patch::moe_pf16)) {
+      const bool def = lanes_on_ && patch::on(patch::moe_comb_lanes) && moe_large_call(c.n, a4_);
+      moe_forward(l.moe, v_, bo_, c.n, nullptr, nullptr, c.s, a4_, def);
+      moe_def_[c.layer] = def;
+      return;
+    }
     calls(c, [&](const View& v) {
       const bf16* vv = at(v_, v.r0, kHidden);
       bf16* bo = at(bo_, v.r0, kHidden);
-      if (!lr) return moe_forward(l.moe, vv, bo, v.n, nullptr, nullptr, c.s);
+      if (!lr) {
+        const bool def = all && v.n == c.n && lanes_on_ && patch::on(patch::moe_comb_lanes) && moe_large_call(v.n, a4_);
+        moe_forward(l.moe, vv, bo, v.n, nullptr, nullptr, c.s, a4_, def);  // P4300: prompt rows W4A4
+        moe_def_[c.layer] = def;
+        return;
+      }
       const bool tp = !taps_.empty();
       const int j = tp ? jl(c.layer) : 0;
       lora_down(vv, kHidden, kHidden, lr->a_mlp, 48, lrm_, v.n, c.s);
@@ -490,11 +539,11 @@ void Engine::build_program() {
       bf16* lg1 = tp ? tmp_lg_ + size_t(kCall) * kExperts : nullptr;
       if (tp) {  // the router without its LoRA: the same call without the delta, into scratch
         keep(tap_idx("lx_mlp"), j, v_, H2, c.s);
-        moe_forward_loop(l.moe, vv, tmp_out_, v.n, nullptr, true, tmp_lg_, c.s);
+        moe_forward_loop(l.moe, vv, tmp_out_, v.n, nullptr, true, tmp_lg_, c.s, a4_);
         keep(tap_idx("lb_router"), j, tmp_lg_, kExperts * 2, c.s);
         keep(tap_idx("ld_router"), j, lrd_, kExperts * 4, c.s);
       }
-      moe_forward_loop(l.moe, vv, bo, v.n, lrd_, true, lg1, c.s);
+      moe_forward_loop(l.moe, vv, bo, v.n, lrd_, true, lg1, c.s, a4_);
       if (tp) keep(tap_idx("ly_router"), j, lg1, kExperts * 2, c.s);
       lin_forward(*lr->sh_gu, vv, lgu_, v.n, c.s);
       const LoraUp ug[2] = {{lr->b_g, 320, 16, lgu_, 640, nullptr}, {lr->b_u, 320, 32, lgu_ + 320, 640, nullptr}};
@@ -517,15 +566,23 @@ void Engine::build_program() {
       loop_shared_combine(vv, lr->sg, ldn_, bo, v.n, c.s);
     });
   };
-  ar(moe, bBO);
+  // the MoE's partial out → its all-reduce: after moe's call, or (P4502) after each lane's shared down + combine here.
+  // Row-wise (a 32-row tile from any start: the same bits); nothing to do when moe ran the whole call.
+  POp moe_comb = op("moe.comb", {bMW}, {bBO}, Rows::kCols);
+  moe_comb.run = [=](const PCtx& c) {
+    if (!moe_def_[c.layer]) return;
+    const Layer& l = *L_[vl_[c.layer].base];
+    calls(c, [&](const View& v) { moe_combine(l.moe, bo_, v.r0, v.n, c.s); });
+  };
+  ar(moe_comb, bBO);
 
   std::vector<int> kinds;
   if (!lw_) {
-    const int k0 = p.kind("gdn0", {attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
+    const int k0 = p.kind("gdn0", {attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe, moe_comb});
     const int k1 = p.kind("gdn_ple", {first(ple_hc), ple_lookup_op, ple_apply_op, attn_hc(false), gdn_proj, gdn_core_op,
-                                      gdn_out, mlp_hc, moe});
-    const int kg = p.kind("gdn", {first(attn_hc(true)), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
-    const int kq = p.kind("qsa", {first(attn_hc(true)), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe});
+                                      gdn_out, mlp_hc, moe, moe_comb});
+    const int kg = p.kind("gdn", {first(attn_hc(true)), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe, moe_comb});
+    const int kq = p.kind("qsa", {first(attn_hc(true)), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe, moe_comb});
     for (int i = 0; i < kLayers; i++) kinds.push_back(is_qsa_layer(i) ? kq : i == 0 ? k0 : i == 1 ? k1 : kg);
   } else {
     // the loop (docs/loop.md): materialise (the pending MLP output combined into X), the anchor A and the passes' exit S
@@ -564,18 +621,18 @@ void Engine::build_program() {
                    lms_ + size_t(v.r0) * 8 + 4, 8, lpart_, lmid_, v.n, c.s);
       });
     };
-    const int k0 = p.kind("gdn0", {attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
+    const int k0 = p.kind("gdn0", {attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe, moe_comb});
     const int k1 = p.kind("gdn_ple", {first(ple_hc), ple_lookup_op, ple_apply_op, attn_hc(false), gdn_proj, gdn_core_op,
-                                      gdn_out, mlp_hc, moe});
-    const int kg = p.kind("gdn", {first(attn_hc(true)), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
-    const int kq = p.kind("qsa", {first(attn_hc(true)), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe});
+                                      gdn_out, mlp_hc, moe, moe_comb});
+    const int kg = p.kind("gdn", {first(attn_hc(true)), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe, moe_comb});
+    const int kq = p.kind("qsa", {first(attn_hc(true)), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe, moe_comb});
     const int ka = p.kind("loop.anchor_gdn", {first(combine), anchor, attn_hc(false), gdn_proj, gdn_core_op, gdn_out,
-                                              mlp_hc, moe});
+                                              mlp_hc, moe, moe_comb});
     const int ke = p.kind("loop.entry_gdn", {first(combine), exit_, entry, mix, attn_hc(false), gdn_proj, gdn_core_op,
-                                             gdn_out, mlp_hc, moe});
-    const int klg = p.kind("loop.gdn", {first(combine), mix, attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
-    const int klq = p.kind("loop.qsa", {first(combine), mix, attn_hc(false), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe});
-    const int kc = p.kind("loop.coda_gdn", {first(combine), attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe});
+                                             gdn_out, mlp_hc, moe, moe_comb});
+    const int klg = p.kind("loop.gdn", {first(combine), mix, attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe, moe_comb});
+    const int klq = p.kind("loop.qsa", {first(combine), mix, attn_hc(false), qsa_proj, qsa_core_op, qsa_o, mlp_hc, moe, moe_comb});
+    const int kc = p.kind("loop.coda_gdn", {first(combine), attn_hc(false), gdn_proj, gdn_core_op, gdn_out, mlp_hc, moe, moe_comb});
     for (int v = 0; v < int(vl_.size()); v++) {
       const VL& x = vl_[v];
       const bool q = is_qsa_layer(x.base);
@@ -595,7 +652,9 @@ void Engine::build_program() {
                      nullptr, v.n, c.s);
     });
   };
-  POp head = op("head", {bY}, {bHEAD}, Rows::kWhole);
+  // (reads X too: after the step the drafter — feed, draft_first — reads X's rows on both ranks, so under P261 the frame
+  // gathers X with y after final.hc)
+  POp head = op("head", {bY, bX}, {bHEAD}, Rows::kWhole);
   head.run = [=](const PCtx& c) { head_compute(lm_, y_, M_, B_, ss_, all_, sparse_, pen_, c.s); };
   p.post({first(fin), head});
 }
@@ -713,7 +772,9 @@ std::vector<int> Engine::rope_host(const std::vector<int>& pos, const std::vecto
 }
 
 const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& pos, const std::vector<int>& slot,
-                          const std::vector<int>& ss, bool all_logits, bool verify) {
+                          const std::vector<int>& ss, bool all_logits, bool verify, bool prompt) {
+  const CiReq ciq = ci_req_;  // (server.checkpoint_inside: this step's only — a throw below leaves none pending)
+  ci_req_ = CiReq{}, ci_done_ = -1, ci_id_ = -1, ci_row_ = 0;
   const int M = int(ids.size()), B = int(slot.size()), S = c_.slots;
   if (M == 0 || M > c_.max_rows || int(pos.size()) != M || int(ss.size()) != B + 1 || ss[0] != 0 || ss[B] != M ||
       B > S)
@@ -742,6 +803,7 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   // P2504: a verify applies its slots' pending GDN records in its GDN kernels; any other step replays them first
   const bool p20 = verify && patch::on(patch::gdn_fused_commit);
   if (!p20) flush_gdn(slot);
+  if (ciq.id >= 0) ci_begin(ciq, pos, slot, prompt, verify);  // (after the replay: the save holds the committed state)
   // the step's host arrays: n-gram predecessors (tokens at p − 2, p − 1; EOS before the sequence), the per-layer
   // pointers of its sequences, pending GDN rows, the PLE windows, mRoPE and media rows
   std::vector<int> prev(2 * M), npend(B);
@@ -786,6 +848,8 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
       mrow.push_back(j0 + *it - p0), msrc.push_back(c_.rank == 0 ? memb_[slot[b]] + size_t(it - mr.begin()) * kHidden : nullptr);
   }
   M_ = M, B_ = B, R_ = R, maxp_ = mp, n_media_ = int(mrow.size()), all_ = all_logits, verify_ = verify, p20_ = p20;
+  // P4300: the rows' kind decides, not their count (NVIDIA's recipe: A4 for prompt tokens; decode / verify / forced A16)
+  a4_ = prompt && !verify && patch::on(patch::moe_pf_a4);
   ids_ = ids, pos_ = pos, slot_ = slot, ss_ = ss;
   sparse_ = verify && spec && spec->sparse && patch::on(patch::sparse_logits);
   pen_ = verify && spec && spec->pen_on;
@@ -794,18 +858,32 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   const bool sync = sync_mode() != 0, taps = !taps_.empty();  // gate taps: the eager plan, one call (≤ kCall rows)
   if (taps && M > kCall) qlog::fail("taps", "a %d-row step (taps: ≤ %d)", M, kCall);
   const bool lanes = B == 1 && M >= 2048 && !sync && !taps && patch::on(patch::pf_lanes);
-  const bool graph = !sync && !taps && M <= kGraphRows && n_media_ == 0 && (all_logits || M == B) &&
+  lanes_on_ = lanes;
+  const bool graph = !sync && !taps && M <= kGraphRows && n_media_ == 0 && (all_logits || M == B) && ci_id_ < 0 &&
                      patch::on(patch::step_graph);
   std::vector<int> lss;
   lmax_.clear();
+  // P261 pf_sp (lanes): the first lane's rows even (its two SP parts equal) — M / 2 rounded up to even, so an even M's
+  // lanes are both even and an odd M's last lane is odd: Lanes::odd_last, rank 1's part running one scratch row past
+  // the step (row M < max_rows of every activation buffer: computed from whatever is there, never read). Before, an
+  // odd M / 2 (every odd fill, e.g. a cold prompt's [0, L − 1) at even L) left the step without SP. The same calls per
+  // row: the same bits.
+  const bool spl = lanes && patch::on(patch::pf_sp) && !lw_;
+  lanes_.odd_last = spl && M % 2 && M < c_.max_rows;
   if (lanes || M > kCall) {
-    lanes_.b = {0, M / 2, M};
+    lanes_.b = {0, spl ? (M / 2 + 1) & ~1 : M / 2, M};
     for (int k = 0; k < 2; k++) {
       lss.push_back(0), lss.push_back(lanes_.rows(k));
       lmax_.push_back(*std::max_element(pos.begin() + lanes_.off(k), pos.begin() + lanes_.off(k) + lanes_.rows(k)));
     }
   } else {
     lanes_.clear();
+  }
+  if (ci_id_ >= 0) {  // server.checkpoint_inside: the call holding the saved row (calls(): a lane / half, else the step)
+    const int k = !lanes_.empty() && ci_row_ >= lanes_.off(1) ? 1 : 0;
+    ci_lo_ = lanes_.empty() ? 0 : lanes_.off(k), ci_hi_ = lanes_.empty() ? M : lanes_.off(k) + lanes_.rows(k);
+    if (lss.empty()) lss.assign(4, 0);
+    lss.insert(lss.end(), {0, ci_row_ - ci_lo_, 0, ci_hi_ - ci_row_});  // the two pieces' seq_start (d_lseq_ + 4, + 6)
   }
   // inputs: the decode-size arrays (one pinned copy for a graph), else the prefill-size ones
   const bool small = M <= kGraphRows;
@@ -832,15 +910,21 @@ const float* Engine::step(const std::vector<int>& ids, const std::vector<int>& p
   }
   chk_begin(s_);
   PMode pm;
-  if (lanes) pm.lanes = &lanes_;
+  // P261 pf_sp: the lanes' replicated HC ops on this rank's half of each lane (core/program sp; lanes of even rows or
+  // an odd last one, above — else the frame keeps every row). Not with the loop adapter on (its loop ops were not
+  // checked sequence parallel)
+  if (lanes) pm.lanes = &lanes_, pm.sp = spl;
+  comm_->rows_rdma(patch::on(patch::rows_rdma));  // P716: the SP gathers over RDMA (P076 off: flat gathers on NCCL)
   if (graph && patch::on(patch::graph_split)) {  // P383: parts cut before Q38_GRAPH_SPLIT's layers (default 2)
     const char* e = std::getenv("Q38_GRAPH_SPLIT");
     pm.cuts = parse_cuts(e && *e ? e : "2", prog_.nlayers());
   }
   const auto& P = prog_.plan(M, pm);
   if (graph)
-    prog_.run(P, &graphs_, {M, B, all_logits, verify, p20, sparse_, pen_, rp_ != nullptr, qsa_core_cluster(M, B, mp)}, 256);
+    prog_.run(P, &graphs_, {M, B, all_logits, verify, p20, sparse_, pen_, rp_ != nullptr, qsa_core_cluster(M, B, mp), a4_},
+              256);
   else prog_.exec(P);
+  ci_id_ = -1, ci_row_ = 0;  // (server.checkpoint_inside: the save's copies are queued)
   head_gather(R, sparse_);
   if (verify) {  // the conv inputs of the verify's rows → the PLE records' rows 9 …; the pending GDN rows were replayed
     const bf16* cin = ple_last_cin(ple_);
@@ -1021,11 +1105,80 @@ void Engine::draft_first(SpecSeq& q, int row0, const std::vector<int>& next) {
     if (row0 != 0) qlog::fail("spec", "draft_first: %d rows from row %d", n, row0);
     feed(q.slot, q.pos - n, std::vector<int>(nx.begin(), nx.begin() + lead));
   }
-  draft({&q}, {row0 + lead}, {std::vector<int>(nx.begin() + lead, nx.end())});
+  // (P684: a request's first drafts are SpecRule::fixed — it may join a round of several sequences next)
+  draft({&q}, {row0 + lead}, {std::vector<int>(nx.begin() + lead, nx.end())}, true);
+}
+
+void Engine::draft_first_seqs(const std::vector<SpecSeq*>& q, const std::vector<int>& row0,
+                              const std::vector<std::vector<int>>& next) {
+  std::vector<std::vector<int>> nx(next);
+  size_t n = 0;
+  for (size_t b = 0; b < q.size(); b++) nx[b].push_back(q[b]->last), n += nx[b].size();
+  if (q.size() == 1 || n > size_t(kCall)) {  // (a head pass takes ≤ kCall rows: then one sequence at a time)
+    for (size_t b = 0; b < q.size(); b++) draft_first(*q[b], row0[b], next[b]);
+    return;
+  }
+  draft(q, row0, nx);
+}
+
+void Engine::hold_rows(const std::vector<int>& rows, int k0) {
+  if (k0 < 0 || k0 + int(rows.size()) > c_.slots) qlog::fail("spec", "hold_rows: rows %d … of %zu (≤ %d)", k0, rows.size(), c_.slots);
+  if (!xh_) xh_ = dalloc<bf16>(size_t(c_.slots) * kX);
+  for (size_t i = 0; i < rows.size(); i++)
+    CUDA_CHECK(cudaMemcpyAsync(xh_ + (k0 + i) * kX, X_ + size_t(rows[i]) * kX, kX * sizeof(bf16), cudaMemcpyDeviceToDevice, s_));
+}
+
+void Engine::rows_back(int n) {
+  if (n < 1 || n > c_.slots || !xh_) qlog::fail("spec", "rows_back: %d rows (held %d)", n, xh_ ? c_.slots : 0);
+  CUDA_CHECK(cudaMemcpyAsync(X_, xh_, size_t(n) * kX * sizeof(bf16), cudaMemcpyDeviceToDevice, s_));
+}
+
+std::vector<std::pair<const void*, size_t>> Engine::slot_bytes(int s, long n) const {
+  if (s < 0 || s >= c_.slots || n < 0 || n > c_.ctx) qlog::fail("slot_bytes", "slot %d · %ld positions", s, n);
+  std::vector<std::pair<const void*, size_t>> v;
+  for (int l = 0; l < nQ_; l++) {
+    v.push_back({cache_->pos(k_kv_, l).at(s, 0), size_t(n) * 1024});
+    v.push_back({cache_->pos(k_ikr_, l).at(s, 0), size_t(n) * 256});
+    v.push_back({cache_->pos(k_ikc_, l).at(s, 0), size_t(n / 4) * 256});
+  }
+  for (int l = 0; l < nG_; l++) v.push_back({cache_->state(k_gdn_, l).page(s, 0), kGdnSB + kGdnConvB});
+  v.push_back({cache_->state(k_ple_, 0).page(s, 0), size_t(kPleWin) * kPleRow});
+  return v;
 }
 
 // ---- prefix checkpoints, the KV pool ------------------------------------------------------------------------------
 bool Engine::ckpt_save(int s, int id) { return cache_->ckpt_save(s, id, history(s), s_); }
+
+// server.checkpoint_inside: this step's save (model.h ckpt_inside). Refused — buffer q.id emptied — unless the step is
+// a prompt piece of q.slot's sequence alone with P146 and d (q.at rounded down to kIdxRatio) lies in its rows'
+// positions [max(1, p0), end) (d = p0: the state as the step finds it, ckpt_save alone)
+void Engine::ci_begin(const CiReq& q, const std::vector<int>& pos, const std::vector<int>& slot, bool prompt, bool verify) {
+  const long d = q.at - q.at % kIdxRatio;
+  const bool one = slot.size() == 1 && slot[0] == q.slot;
+  const long p0 = one ? pos.front() : 0, end = one ? long(pos.back()) + 1 : 0;
+  if (!(one && prompt && !verify && cache_->ckpt_on() && d >= std::max(1L, p0) && d < end) ||
+      !cache_->ckpt_save(q.slot, q.id, d, s_)) {
+    cache_->ckpt_drop(q.id);
+    return;
+  }
+  ci_done_ = d;
+  if (d > p0) ci_id_ = q.id, ci_slot_ = q.slot, ci_row_ = int(d - p0);
+}
+
+bool Engine::ci_at(const View& v) const {
+  if (ci_id_ < 0 || ci_row_ < v.r0 || ci_row_ >= v.r0 + v.n) return false;
+  if (v.r0 != ci_lo_ || v.r0 + v.n != ci_hi_ || v.B != 1)
+    qlog::fail("ckpt", "inside: a call of rows [%d, %d) × %d sequences, the save planned in [%d, %d)", v.r0, v.r0 + v.n,
+               v.B, ci_lo_, ci_hi_);
+  return true;
+}
+
+void Engine::ci_copy(int kind, int layer, cudaStream_t s) {
+  uint8_t* dst = cache_->ckpt_state(ci_id_, kind, layer);
+  if (!dst) qlog::fail("ckpt", "inside: buffer %d holds no state %d layer %d", ci_id_, kind, layer);
+  const size_t n = kind == k_ple_ ? size_t(kPleWin) * kPleRow : kGdnSB + kGdnConvB;  // (the kinds' pages: model.cc)
+  CUDA_CHECK(cudaMemcpyAsync(dst, cache_->state(kind, layer).page(ci_slot_, 0), n, cudaMemcpyDeviceToDevice, s));
+}
 
 long Engine::ckpt_restore(int s, int id) {
   const long q = cache_->ckpt_restore(s, id, history(s), s_);

@@ -120,7 +120,29 @@ void Engine::mtp_upload() {
   m->ids = reinterpret_cast<int*>(m->si.at(15)), m->drafts = reinterpret_cast<int*>(m->si.at(16));
   m->posL = reinterpret_cast<int*>(m->si.at(17)), m->srcL = reinterpret_cast<int*>(m->si.at(18));
   m->rpL = reinterpret_cast<int*>(m->si.at(19));
+  m->prb = dalloc<float>(K * S);
+  CUDA_CHECK(cudaMallocHost(&m->h_prb, K * S * sizeof(float)));
   mtp_ = std::move(m);
+}
+
+// P684 / P809: this model's stopping rule (core/spec.h SpecRule — its formula with Qwen's numbers, no sweep). One more
+// draft costs a verify row and a chain step. 12-06 step_prof at 8K, one sequence (results/runs/2026-12-06-qwen-loop/
+// loop-prof/run3-prof.log): verify 19.5 / 21.8 / 24.4 / 25.9 / 26.8 ms at 1 … 5 rows (~1.6 ms a row; 12-13: 1.6 ms a
+// row on to 14 rows, 40.5 ms), the 4-draft chain 5.58 ms (~1.4 ms a step) → ΔT ≈ 3.0 ms; λ ≈ 0.10 tokens a ms (one
+// sequence 89 … 98 tok/s) → θ = λ·ΔT ≈ 0.30; r ≈ 0.75 (the next draft's acceptance after accepted ones: code ~0.9,
+// prose ~0.65 in the same log's rounds) → th = θ / r ≈ 0.40 for every draft. One rule for every temperature: greedy
+// sequences read th too (thg is not read here). Rounds of ≥ 3 sequences keep rule.fixed (4) whole — the rule inside it
+// (P3005) gave no more there (retired).
+namespace {
+constexpr int kRuleFixed = 4, kRuleSolo = 2;
+constexpr float kRuleTh = 0.40f;
+}  // namespace
+
+void Engine::spec_rule_init(Spec& sp) {
+  SpecRule& r = sp.rule;
+  r.fixed = kRuleFixed, r.solo = kRuleSolo;
+  for (int j = 2; j <= kSpecRuleMax; j++) r.th[j] = r.thg[j] = kRuleTh;
+  sp.rule_env();  // (XX_SPEC_TH: th — read for every sequence here)
 }
 
 // One head pass over M rows of B sequences (rows of one sequence consecutive: seq): positions pos, hidden rows src of
@@ -232,25 +254,57 @@ void Engine::feed(int slot, int pos0, const std::vector<int>& next) {
   }
 }
 
+// several sequences' prompt rows of the last step in one head pass (server.prefill_pack): the same caches as feed()
+void Engine::feed_seqs(const std::vector<int>& slot, const std::vector<int>& pos0, const std::vector<int>& row0,
+                       const std::vector<std::vector<int>>& next) {
+  if (!mtp_) qlog::fail("mtp", "MTP head not loaded (EngineCfg.mtp)");
+  Mtp& m = *mtp_;
+  m.h_temp.clear(), m.h_topp.clear(), m.h_minp.clear(), m.h_topk.clear(), m.h_seed.clear(), m.h_ctr.clear();
+  std::vector<int> pos, src, ids, sl, seq{0};
+  for (size_t b = 0; b < slot.size(); b++) {
+    const int n = int(next.at(b).size());
+    if (!n) continue;
+    for (int j = 0; j < n; j++) pos.push_back(pos0[b] + j), src.push_back(row0[b] + j);
+    ids.insert(ids.end(), next[b].begin(), next[b].end());
+    sl.push_back(slot[b]), seq.push_back(int(ids.size()));
+  }
+  if (ids.empty()) return;
+  if (int(ids.size()) > kCall) qlog::fail("mtp", "feed_seqs: %zu rows (≤ %d a pass)", ids.size(), kCall);
+  mtp_pass(pos, sl, seq, src, &ids, 1, false);
+}
+
 // core/spec's drafter: the head over each sequence's new rows (rows row0[b] … of the target's X, positions q.pos − n …,
 // the token after each next[b]: its last q.last), then the chain — draft i at position q.pos + 1 + i drawn from the
-// previous pass's row, fed back as the next pass's token (no host round trip). Each sequence drafts ndraft (fewer below
-// its cap or near the context's end: positions pos + 2·drafts stay in the window); the chain runs to the most.
+// previous pass's row, fed back as the next pass's token. Each sequence drafts up to its count (fewer below its cap or
+// near the context's end: positions pos + 2·drafts stay in the window); the chain runs to the most.
+// Counts: the base — ndraft (decode.drafts) every sequence. P684 spec_adapt (core/spec.h SpecRule, spec_rule_init): in
+// a call of ≤ rule.solo sequences (not a request's first drafts: first) a sampled sequence — a greedy one too with
+// P809 — goes on to draft n + 1 while rule.next(its drafts' own probabilities, n) holds, up to ndraft (a stopping time:
+// the decision reads drafts 1 … n only); every other sequence drafts rule.fixed. The chain's next step runs only while
+// some sequence goes on.
 // P019 (sparse_logits, every sequence's sampling inside the records' reach): the passes leave candidate records and the
 // draws read them — a row the records cannot decide (NaN / inf) makes the call again with full rows (positional
 // caches: the same values).
-void Engine::draft(const std::vector<SpecSeq*>& q, const std::vector<int>& row0, const std::vector<std::vector<int>>& next) {
+void Engine::draft(const std::vector<SpecSeq*>& q, const std::vector<int>& row0, const std::vector<std::vector<int>>& next,
+                   bool first) {
   if (!mtp_ || !spec) qlog::fail("mtp", "draft: no MTP head (EngineCfg.mtp) or no round loop (Engine::spec)");
   Mtp& m = *mtp_;
   const int B = int(q.size());
   spec->qs_alloc();
   std::vector<int> nd(B), slot(B), hpos, hsrc, hids, fss{0};
+  std::vector<char> rule(B, 0);
   int k = 0;
   bool sp = patch::on(patch::sparse_logits);
+  const SpecRule& R = spec->rule;
+  const bool adapt = patch::on(patch::spec_adapt), cut = adapt && !first && B <= R.solo;
+  const int fx = std::max(1, std::min(c_.ndraft, R.fixed));
   m.h_temp.resize(B), m.h_topp.resize(B), m.h_minp.resize(B), m.h_topk.resize(B), m.h_seed.resize(B);
   for (int b = 0; b < B; b++) {
     const SpecSeq& x = *q[b];
-    const int want = x.cap > 1 ? std::min(c_.ndraft, x.cap - 1) : c_.ndraft;
+    rule[b] = cut && (x.temp > 0.f || patch::on(patch::spec_greedy));
+    // the count: base ndraft; P684: the rule's sequences up to ndraft, every other one fixed
+    const int top = !adapt || rule[b] ? c_.ndraft : fx;
+    const int want = x.cap > 1 ? std::min(top, x.cap - 1) : top;
     nd[b] = std::max(1, std::min(want, (c_.ctx - 1 - x.pos) / 2)), k = std::max(k, nd[b]);
     slot[b] = x.slot;
     m.h_temp[b] = x.temp, m.h_topp[b] = x.top_p, m.h_minp[b] = x.min_p, m.h_topk[b] = x.top_k, m.h_seed[b] = x.seed;
@@ -264,29 +318,53 @@ void Engine::draft(const std::vector<SpecSeq*>& q, const std::vector<int>& row0,
     for (int b = 0; b < B; b++) m.h_ctr[size_t(i) * B + b] = uint64_t(q[b]->pos + i + 1);
   for (;;) {
     mtp_pass(hpos, slot, fss, hsrc, &hids, 1, sp);
-    if (chain(q, nd, k, sp)) return;
+    if (chain(q, nd, rule, k, sp)) return;
     sp = false;  // P019: a head row held a NaN / inf — the same passes again with full rows
   }
 }
 
-bool Engine::chain(const std::vector<SpecSeq*>& q, const std::vector<int>& nd, int k, bool sp) {
+// The chain: step i draws draft i + 1 of every sequence from the previous pass's rows, then — while some sequence goes
+// on — the next pass. nd: each sequence's most; rule: the sequences P684 cuts (rule.next on their drafts' own
+// probabilities). A decision whose threshold reads no value (th ≤ 0: on; > 1: off) or a sequence without the rule
+// needs nothing from the GPU; otherwise the draws' probabilities so far come to the host first (one wait a step) —
+// without such a decision the steps queue as one stream and the host waits once at the end, as before.
+bool Engine::chain(const std::vector<SpecSeq*>& q, const std::vector<int>& nd, const std::vector<char>& rule, int k,
+                   bool sp) {
   Mtp& m = *mtp_;
   const int B = int(q.size()), ND = c_.ndraft;
   const bool batch = B <= kGraphRows && patch::on(patch::step_graph);
-  bool any_t = false;
-  for (auto* x : q) any_t |= x->temp > 0.f;
-  std::vector<int> slot(B), seq(B + 1), pos(B), src(B);
+  const SpecRule& R = spec->rule;
+  auto valued = [&](int n) { return R.th[n + 1] > 0.f && R.th[n + 1] <= 1.f; };  // the decision for draft n + 1 reads qp
+  // P809: a greedy rule sequence with a decision that reads values — its draws' probabilities = its argmax's at
+  // temperature 1 (sample_rows gives 1 for a greedy row)
+  bool any_t = false, gconf = false;
+  for (int b = 0; b < B; b++) {
+    any_t |= q[b]->temp > 0.f;
+    for (int j = 1; rule[b] && !(q[b]->temp > 0.f) && j < nd[b] && !gconf; j++) gconf = valued(j);
+  }
+  std::vector<int> slot(B), seq(B + 1), pos(B), src(B), n(B, 0);
+  std::vector<char> on(B, 1);
+  std::vector<float> qv;
   for (int b = 0; b <= B; b++) seq[b] = b;
   for (int b = 0; b < B; b++) slot[b] = q[b]->slot;
+  int steps = 0, got = 0;  // chain steps run; probability rows on the host
   for (int i = 0; i < k; i++) {
     const uint64_t* ctr = m.ctr + size_t(i) * B;
-    if (sp) sample_rows_sparse(cand_recv_, B, B, kVocab, m.temp, m.topk, m.topp, m.minp, m.seed, ctr, m.ids, nullptr, s_);
-    else sample_rows(lg_, B, kVocab, m.temp, m.topk, m.topp, m.minp, m.seed, ctr, m.ids, nullptr, s_);
+    float* prb = m.prb + size_t(i) * B;
+    if (sp) sample_rows_sparse(cand_recv_, B, B, kVocab, m.temp, m.topk, m.topp, m.minp, m.seed, ctr, m.ids, prb, s_);
+    else sample_rows(lg_, B, kVocab, m.temp, m.topk, m.topp, m.minp, m.seed, ctr, m.ids, prb, s_);
+    if (gconf) {
+      if (sp) mtp_conf_cands(cand_recv_, B, B, m.temp, prb, s_);
+      else greedy_conf_rows(lg_, B, kVocab, m.temp, m.ids, prb, s_);
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(m.drafts + i, size_t(k) * 4, m.ids, 4, 4, B, cudaMemcpyDeviceToDevice, s_));
+    for (int b = 0; b < B; b++)
+      if (on[b]) n[b] = i + 1;  // (drafts each sequence holds)
+    steps = i + 1;
     if (any_t) {  // q of the accept test (its drafts outlive this call): records + this rank's half, or the full row
       std::vector<CopyJob> cp;
       for (int b = 0; b < B; b++) {
-        if (!(q[b]->temp > 0.f && i < nd[b])) continue;
+        if (!(q[b]->temp > 0.f && on[b])) continue;
         const size_t r = size_t(q[b]->slot) * ND + i;
         if (sp) {
           for (int h = 0; h < 2; h++)
@@ -300,17 +378,46 @@ bool Engine::chain(const std::vector<SpecSeq*>& q, const std::vector<int>& nd, i
       dcopy(cp, batch);
     }
     if (i + 1 == k) break;
+    // each sequence still on holds i + 1 drafts: draft i + 2 or not (its most, the rule, or every one without it)
+    const int hn = i + 1;
+    bool need = false, any = false;
+    for (int b = 0; b < B; b++) need |= on[b] && rule[b] && hn < nd[b] && valued(hn);
+    if (need) {  // the probabilities of the steps not yet on the host (every rank the same values: gathered rows)
+      CUDA_CHECK(cudaMemcpyAsync(m.h_prb + size_t(got) * B, m.prb + size_t(got) * B, size_t(hn - got) * B * 4,
+                                 cudaMemcpyDeviceToHost, s_));
+      CUDA_CHECK(cudaStreamSynchronize(s_));
+      got = hn;
+    }
+    for (int b = 0; b < B; b++) {
+      if (!on[b]) continue;
+      bool go = hn < nd[b];
+      if (go && rule[b] && valued(hn)) {
+        qv.resize(hn);
+        for (int j = 0; j < hn; j++) qv[j] = m.h_prb[size_t(j) * B + b];
+        go = R.next(qv.data(), hn, nd[b]);
+      } else if (go && rule[b]) {
+        go = R.th[hn + 1] <= 0.f;
+      }
+      on[b] = go, any |= go;
+    }
+    if (!any) break;
     for (int b = 0; b < B; b++) pos[b] = q[b]->pos + i, src[b] = i == 0 ? m.last[b] : b;
     mtp_pass(pos, slot, seq, src, nullptr, 0, sp);
   }
   std::vector<int> d(size_t(B) * k);
   CUDA_CHECK(cudaMemcpyAsync(d.data(), m.drafts, d.size() * 4, cudaMemcpyDeviceToHost, s_));
+  if (steps > got)
+    CUDA_CHECK(cudaMemcpyAsync(m.h_prb + size_t(got) * B, m.prb + size_t(got) * B, size_t(steps - got) * B * 4,
+                               cudaMemcpyDeviceToHost, s_));
   CUDA_CHECK(cudaStreamSynchronize(s_));
-  if (sp && std::find(d.begin(), d.end(), kSparseDense) != d.end()) return false;  // the full rows again
+  for (int b = 0; sp && b < B; b++)  // P019: a kept draft the records could not decide → the full rows again
+    for (int j = 0; j < n[b]; j++)
+      if (d[size_t(b) * k + j] == kSparseDense) return false;
   for (int b = 0; b < B; b++) {
     SpecSeq& x = *q[b];
-    x.drafts.assign(d.begin() + size_t(b) * k, d.begin() + size_t(b) * k + nd[b]);
-    x.conf.clear(), x.qp.clear();
+    x.drafts.assign(d.begin() + size_t(b) * k, d.begin() + size_t(b) * k + n[b]);
+    x.conf.clear(), x.qp.resize(n[b]);
+    for (int j = 0; j < n[b]; j++) x.qp[j] = m.h_prb[size_t(j) * B + b];
     Spec::QDraw& w = spec->qd[x.slot];
     w.prob = x.temp > 0.f, w.sparse = sp, w.t = x.temp, w.tp = x.top_p, w.mp = x.min_p, w.tk = x.top_k;
   }

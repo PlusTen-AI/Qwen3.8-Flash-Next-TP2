@@ -24,10 +24,14 @@ The reference is vLLM 0.32 serving that checkpoint (the reference deployment). T
 
 ## Precision: the checkpoint's weights as stored
 
+The weights run as stored, at the precision NVIDIA's serving recipe for this checkpoint runs them: the routed experts'
+NVFP4 label (modelopt, input scales stored) is W4A4, and the recipe runs prompt rows A4 and decode A16.
+
 | tensors | stored | how they run |
 |---|---|---|
 | GDN in_proj_qkv / z / b / a and out_proj, QSA q / k / v / o and the indexer's index_qk_proj, shared experts | MXFP8: e4m3 + UE8M0 per 32 along K | W8A16 — `kernels/linear` (the shared expert inside `kernels/moe`): bf16 activations, the weights dequantized exactly (e4m3 · 2^(s−127)) into bf16 `mma.sync`, fp32 accumulate, one bf16 rounding |
-| routed experts (512 a layer) | NVFP4: e2m1 + E4M3 per 16 (csf-compressed in the checkpoint, decoded to E4M3 at load) + an fp32 global scale | W4A16 — `kernels/moe`: router bf16 logits → softmax fp32 → top-10 (lower id on ties) → renormalised; bf16 activations, the weights exact in bf16, the global scale on the fp32 sum; `h = bf16(bf16(silu(g)) · u)`, `y_e = bf16(acc · w_e · g)`, `Σ_e y_e` in fp32 in expert-id order → bf16, plus the shared expert `bf16(bf16(σ(bf16 logit)) · bf16(down))` — Marlin W4A16's rounding points in vLLM 0.32 |
+| routed experts (512 a layer), decode / verify / forced rows | NVFP4: e2m1 + E4M3 per 16 (csf-compressed in the checkpoint, decoded to E4M3 at load) + an fp32 global scale, the input scales of gate / up / down | W4A16 — `kernels/moe`: router bf16 logits → softmax fp32 → top-10 (lower id on ties) → renormalised; bf16 activations, the weights exact in bf16, the global scale on the fp32 sum; `h = bf16(bf16(silu(g)) · u)`, `y_e = bf16(acc · w_e · g)`, `Σ_e y_e` in fp32 in expert-id order → bf16, plus the shared expert `bf16(bf16(σ(bf16 logit)) · bf16(down))` — Marlin W4A16's rounding points in vLLM 0.32 |
+| routed experts, prompt rows (PROMPT / LAST steps; P4300) | the same, read as stored (no second copy) | W4A4 — `kernels/moe/p4300_moe_pf_a4.cuh`, `mma kind::mxf4nvf4` (m16n8k64, fp32 accumulate): x quantized to NVFP4 once a row with one input global scale a layer, `gs1 = 1 / max_e max(gate.input_scale_e, up.input_scale_e)`; per 16 `sf = e4m3_rn_sat(min(amax · gs / 6, 448))`, codes by \|v\| against `sf / gs · {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5}` (ties to the even code); `g, u = bf16(acc · ws2 / gs1)`, h as above, then quantized the same way with `gs2_e = 1 / down.input_scale_e`; `y_e = bf16(acc · w_e · ws2 / gs2_e)`; the combine as above — the rule of NVIDIA's serving recipe for this checkpoint (b12x A4 prefill) |
 | MTP experts | NVFP4 with plain E4M3 scales (W4A16 in the checkpoint) | the same W4A16 kernel |
 | PLE n-gram table | NVFP4, 128 shards | `kernels/hc`: the looked-up rows dequantized exactly to bf16 |
 | QSA cache (12 layers + the MTP's) | bf16: K ‖ V of the rank's KV head, raw indexer keys, one compressed key per 4 tokens (bf16 mean of 4 raw keys → norm → RoPE) | `kernels/qsa`: scores `Σ_h ReLU(q_h · k̂)` as bf16 MMA chains with fp32 sums, exact top-512 blocks (higher score, then lower block); attention bf16 `Q · Kᵀ` MMAs, fp32 exp2 softmax per 32-token tile, P bf16, `P · V` fp32, LSE merge in tile order, `bf16(o · σ(gate))` |
@@ -38,8 +42,11 @@ The reference is vLLM 0.32 serving that checkpoint (the reference deployment). T
 Activations between kernels are bf16. Every kernel is deterministic and batch-invariant: a row's result is the same
 chain of operations whatever M is or whatever else is in the step (K splits by shape only, fixed attention tiles, no
 float atomics). The prefill kernels (large M) compute a row with the decode kernels' operations in the same order, so a
-row's values also do not depend on the path or on how its sequence's rows are split over steps: decode, verify rows,
-copy rounds, prefill chunks and pieces, and cache reuse give the same bits for the same token.
+row's values also do not depend on how its sequence's rows are split over steps. Prompt rows (the PROMPT / LAST steps)
+take the W4A4 experts in any step: prefill chunks and pieces, prompts packed with others, checkpoints saved inside a
+step and cache reuse give a prompt the same bits. Decode, verify rows, copy rounds and forced tokens take the W4A16
+experts and give each other's bits; a token read as a prompt row and the same token decoded differ in the experts'
+activation rounding (P4300 off: every row W4A16, decode's bits everywhere).
 
 ## TP = 2
 
@@ -58,7 +65,12 @@ core/cache, core/spec: docs/frame.md), `engine/src/model/mtp.cc` the MTP drafter
 - **MoE** (48 layers): router replicated; every routed expert's intermediate halved (320 of 640 a rank: gate / up
   rows, down columns — each rank reads half of each selected expert), the shared expert likewise, its gate replicated;
   one bf16 all-reduce of `routed + shared`.
-- **HC modules** and the final mixer: replicated, on identical reduced activations.
+- **HC modules** and the final mixer: replicated, on identical reduced activations. In prefill lanes (P261 pf_sp, the
+  frame's sequence parallel) each rank runs hc.expand, ple.hc, attn.hc, mlp.hc and the final mixer on its half of
+  every lane's rows: the all-reduces whose sums only they read (embedding, out_proj / o_proj, MoE) become
+  reduce-scatters — each rank's rows get the same `bf16(a + b)` — and their outputs (u, v; X before PLE's causal conv;
+  X ‖ y after the final mixer, read by the head and the drafter) are all-gathered with the owner's bytes, over the
+  RDMA transport (P716; the flat all-gathers stay on NCCL, P076 off).
 - **PLE**: the n-gram table's shards 0–63 on rank 0, 64–127 on rank 1; each rank looks up its rows (zeros elsewhere),
   one bf16 all-reduce; the rest replicated.
 - **lm_head** split by vocabulary (124,160 a rank), fp32 logits all-gathered (NCCL) · **embedding** split by
@@ -116,11 +128,17 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
 
 ## Scheduler (`server/scheduler.py`)
 
-- Slots (`server.slots`, 8; `slots × (decode.drafts + 1)` ≤ 128 verify rows, checked at start): each running request
-  holds one, and a slot keeps its sequence's state after the request for reuse. Each loop runs at most one prefill
-  chunk (`server.chunk`, 16,384 rows), then one speculative round over every decoding sequence. A prompt whose rest fits
-  in one chunk cuts in (fewest tokens left first); longer prompts take turns, a chunk each. With `server.decode_chunk`
-  a chunk is read in pieces (≥ 512 rows) with a round between two while others decode — the same bits.
+- Slots (`server.slots`, 8, at most 16; the engine keeps logits for `slots × (decode.drafts + 1)` rows): each running
+  request holds one, and a slot keeps its sequence's state after the request for reuse. Each loop runs at most one
+  prefill chunk (`server.chunk`, 16,384 rows), then one speculative round over every decoding sequence. A prompt whose
+  rest fits in one chunk cuts in (fewest tokens left first); longer prompts take turns, a chunk each. With
+  `server.decode_chunk` a chunk is read in pieces (≥ 512 rows) with a round between two while others decode — the same
+  bits.
+- Prompts read together (`server.prefill_pack`, on): prompts waiting at the same time share one fill and one last-row
+  step, up to a chunk of rows; a burst's first prompt waits up to `server.prefill_gather_ms` (30) for the requests still
+  being tokenized. The binding runs a pack over 8,192 rows as engine steps of consecutive sequences (a longer one alone,
+  in lanes), feeds each sequence's rows to the MTP head, keeps each sequence's logit row of the last-row step and makes
+  the packed sequences' first drafts in one head pass — each prompt's first token, drafts and caches as read alone.
 - Decode is a speculative round (core/spec `Spec::round` on the engine's target): verify, exact accept, commit, the head over the kept rows, new
   drafts. Greedy requests get plain decoding's tokens, sampled ones the same distribution (acceptance with the
   request's own sampling, penalties and seed; random keys depend on seed and position only).
@@ -150,8 +168,11 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
   exactly those (≈ 55 MiB, one size for any history) into a pool all slots share (`server.checkpoints`, 128, in free
   pool memory, kept by recency, never a slot's newest): before a prompt's last row (which then runs as a step of its
   own), at the start of its last message, 1,024 tokens before its end and after a prefill chunk every
-  `server.checkpoint_every` (8,192) tokens. A request that shares a busy slot's checkpoint maps that slot's QSA chunks
-  below it (shared, read-only) and copies only the chunk the position falls in.
+  `server.checkpoint_every` (8,192) tokens. A point inside a prompt fill is saved by the fill itself
+  (`server.checkpoint_inside`, on; the binding's `fill_ckpt`): at a multiple of 4 (the compressed indexer keys' groups)
+  the GDN core and the PLE call split their rows there and the slot's states are copied between the two pieces, so the
+  fill is not cut into two steps. A request that shares a busy slot's checkpoint maps that slot's QSA chunks below it
+  (shared, read-only) and copies only the chunk the position falls in.
 - Rollback after a verify: the QSA caches are positional — the next step rewrites every rejected position before
   reading it. The GDN state is not written by a verify: it records each row (e^g, δ, k and the conv input; up to 16
   rows a sequence), and the commit replays the kept rows with the kernel's two roundings in order and shifts the conv
@@ -167,9 +188,14 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
   from the head's own multi-stream output. A sampling request's drafts are drawn with its temperature / top-k / top-p /
   min-p and seed, and those q rows go to the acceptance; greedy drafts are argmax. P3002: a head pass over several rows of a
   sequence writes every row's cache but runs attention, MoE, mixer and lm_head on its last row only.
-- **Drafts a round**: `decode.drafts` (4; 1 … 15; 0.1.7's `server.draft_depth`); a round verifies min(drafts,
-  cap − 1) of them (its cap: `max_tokens`, the context, the first token the server could force) and leaves as many new
-  ones.
+- **Drafts a round**: `decode.drafts` (13; 1 … 15; 0.1.7's `server.draft_depth`) at most. A round of one or two
+  sequences (P684 `spec_adapt`, the common core/spec SpecRule) chains each sequence's drafts while the product of their
+  own probabilities stays at or above 0.40 a draft, up to `decode.drafts`, each sequence cut at its own stop and the
+  next chain step run only while one goes on; a greedy draft's probability is the MTP's own probability of its argmax at
+  temperature 1 (P809 `spec_greedy`: one rule for every temperature). The decision for a draft reads only the drafts
+  before it, so greedy tokens are plain decoding's and sampled ones keep their distribution. Rounds of three or more
+  sequences and a request's first drafts after its prompt take 4. A round verifies min(drafts, cap − 1) of them (its
+  cap: `max_tokens`, the context, the first token the server could force) and leaves new ones.
 - **Verify**: one target step over `[last, d_0 … d_k]` of every sequence (all logits); `spec_accept` (`kernels/sample`)
   in exact integers: accept with p(d) / q(d), else draw from the residual (p − q)⁺; P016 block verification
   (Sun et al. 2024) for T > 0, the same distribution; greedy requests: argmax matching. Penalties act on the target rows
@@ -182,16 +208,18 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
   whole, at most `decode.copy_rows` − 1 (15); a copy that keeps fewer than 4 doubles the match it needs next (up to
   8×). Every verify row is drawn as plain decoding draws that position and a copied token is kept while the draw equals
   it; then commit, the head over the kept rows and new drafts. Greedy replies keep their tokens, sampled ones their
-  distribution (a seed gives the same text again; alone and in a batch may differ). Not in rounds of several
-  requests; a copy is cut to the round's cap (`max_tokens`, the context, the first token a thinking budget or the loop
-  guard could force, an end token).
+  distribution (a seed gives the same text again; alone and in a batch may differ). In rounds of several requests
+  (`decode.copy_shared`, on; the binding's `spec_round_copy`) a request's copy (at most logit rows / B − 1 tokens) is
+  verified in place of its MTP drafts beside the others' drafts, accepted as a one-hot draft. A copy is cut to the
+  round's cap (`max_tokens`, the context, the first token a thinking budget or the loop guard could force, an end
+  token).
 
 ## Kernels (`engine/src/kernels/<family>`)
 
 | family | what |
 |---|---|
 | `linear` | MXFP8 W8A16 and bf16 linears: a skinny decode GEMM (M ≤ 64) and tiled prefill tiles with the same per-row arithmetic (P004), the P013 12-bit copy, the NVFP4 draft lm_head (P801) |
-| `moe` | router + top-10 and the NVFP4 W4A16 experts with the MXFP8 shared expert in two launches at decode (P2606 router), the large-M path for prefill (P2714), P1200 4-bit scales, P2605 12-bit router |
+| `moe` | router + top-10 and the NVFP4 W4A16 experts with the MXFP8 shared expert in two launches at decode (P2606 router), the large-M path for prefill (P2714) with the W4A4 prompt-row experts (P4300), one call up to 16,384 rows (P4301) and its shared down + combine lane by lane (P4502), P1200 4-bit scales, P2605 12-bit router |
 | `gdn` | the GDN core: conv, delta rule on the fp32 state, gated norm; verify records, commit, P2504 fused commit; P2503 prefill |
 | `qsa` | norms + RoPE / YaRN / mRoPE, cache writes, indexer scores, exact top-512 selection (P2119 in prefill), sparse attention + LSE merge + gate (P2300 at long context) |
 | `hc` | the HC modules (combine, grouped norm, down / up mix; P2414 fused prefill, P2415 12-bit copy, P2416 after the all-reduce), the embedding, PLE |
@@ -205,8 +233,9 @@ One line per patch: number, name, default, what it changes. The base implementat
 variant (`kernels/<family>/pNNN_<name>.cuh` or a branch in `model.cc`) and has an off switch: `[patches] name = false`
 in `serve.local.toml`, or `Q38_PATCHES="+name,-name"`. A patch that changes arithmetic must give the base's bits
 ([engine/tests/patch_check.py](../engine/tests/patch_check.py): the logits of the prompt's last row and of greedy
-decode steps, the patch off against on). Patches that change only the drafts or how a round is verified (P801, P016,
-P168) keep the output distribution (the common core/spec round; through 1.1.0 the engine's own spec_check: greedy
+decode steps, the patch off against on). P4300 is the one exception: it runs the prompt rows' experts at the
+checkpoint's W4A4 label (above), so patch_check keeps it on in the base. Patches that change only the drafts or how a
+round is verified (P801, P016, P168, P684, P809) keep the output distribution (the common core/spec round; through 1.1.0 the engine's own spec_check: greedy
 rounds give plain greedy's tokens with the fp32 logits rows bitwise, a seed the same tokens alone and in a batch).
 
 ## Communication (`engine/src/core/comm.*`, `engine/src/kernels/comm` — the common layer's Comm and transport)
@@ -220,8 +249,10 @@ rounds give plain greedy's tokens with the fp32 logits rows bitwise, a seed the 
   gather runs beside the lanes' all-reduces, and the transport takes one call at a time) and every all-reduce with
   the patch off.
 - Prefill: P260 runs chunks of 2,048 rows and more in two lanes of the common frame (core/program), each lane's
-  all-reduces as P075 tickets on the comm stream under the other lane's compute; the MoE once over the chunk up to
-  8,192 rows (its all-reduce lane by lane, P673), lane by lane above.
+  all-reduces as P075 tickets on the comm stream under the other lane's compute (P261: reduce-scatters and row gathers,
+  over the RDMA transport with P716); the MoE once over the chunk up to 16,384 rows (P4301: every expert's weights
+  read once a chunk), its shared down + combine lane by lane with each lane's all-reduce after its rows (P4502; P673:
+  the all-reduce lane by lane).
 
 ## Numerics against the reference
 
@@ -233,6 +264,8 @@ not kept; images and videos also `server/check_vision.py`). The rounding points 
 it: bf16 activations between ops and bf16 all-reduces, the fp32 GDN state, Marlin W4A16's points in the MoE, vLLM's
 rotary tables, fp32 logits. Where the engine differs, on purpose:
 
+- prompt rows run the routed experts W4A4 (P4300), as NVIDIA's serving recipe for this checkpoint runs prefill, where
+  the reference deployment runs Marlin W4A16 in both phases;
 - MXFP8 layers keep bf16 activations (W8A16) where the reference quantizes the activation to MXFP8 (the shared
   expert's down projection input, the vision tower's MXFP8 layers);
 - the vision tower adds the bias (and the global scale) to the fp32 sum before its one bf16 rounding (the reference

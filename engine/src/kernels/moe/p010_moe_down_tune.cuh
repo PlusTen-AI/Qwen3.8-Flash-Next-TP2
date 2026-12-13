@@ -168,7 +168,7 @@ __global__ void __launch_bounds__(128, 2) k_sdown(LArgs a) {
   extern __shared__ __align__(128) uint8_t sm[];
   bf16* sse = reinterpret_cast<bf16*>(sm + SD_BT * I * 2);  // [32 rows][128 outputs]
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, r = lane >> 2, q = lane & 3;
-  const int T = blockIdx.x / SD_NS, part = blockIdx.x % SD_NS, t0 = SD_BT * T, cnt = min(SD_BT, a.M - t0);
+  const int T = blockIdx.x / SD_NS, part = blockIdx.x % SD_NS, t0 = a.r0 + SD_BT * T, cnt = min(SD_BT, a.r0 + a.M - t0);
   const int nj = (cnt + 7) >> 3;
   for (int c = tid; c < SD_BT * (I / 8); c += 128) {
     const int t = c / (I / 8), ch = c % (I / 8);

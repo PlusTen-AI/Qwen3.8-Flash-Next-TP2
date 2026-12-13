@@ -1,4 +1,4 @@
-// moe_large.cuh — large-M (prefill) path of moe_forward, 64 < M ≤ 8192. Included once by moe.cu (one translation unit:
+// moe_large.cuh — large-M (prefill) path of moe_forward, 64 < M ≤ 8192 (16,384: moe_reserve_rows). Included once by moe.cu (one translation unit:
 // same device helpers, same weight layout (decode A-fragment blocks, read in place — no second copy), same MoeW).
 //
 // Launches (stream-ordered, graph-capturable, grids depend on M only):
@@ -19,15 +19,20 @@
 //   gate/up: 5 chains of 32 k-steps, summed in order; down: one chain of 20 k-steps.
 // No float atomics; integer atomics only build per-block expert masks (order-free OR). Results do not depend on M, on
 // the other rows, or on where a pair sits in the work lists.
-// Workspace: one process-wide allocation for M = 8192 (refcounted by moe_upload/moe_free), shared by every MoeW — so
-// large-M calls must be stream-ordered with each other (one layer at a time), as the per-layer decode scratch already is.
+// P4300 (an A4 call, any 1 ≤ M ≤ the workspace's rows): k_up and the routed down item are p4300_moe_pf_a4.cuh's W4A4
+// forms (after a k_qx pass that quantizes x once a row); the other launches are these.
+// Workspace: one process-wide allocation (refcounted by moe_upload/moe_free) for 8192 rows, or up to 16,384
+// (moe_reserve_rows before the first upload: P4301 moe_pf16, a 16K prompt chunk in one call — the experts' weights read
+// once a chunk), shared by every MoeW — so large-M calls must be stream-ordered with each other (one layer at a time),
+// as the per-layer decode scratch already is. P4502 moe_comb_lanes: a call may stop before k_sdown (defer) and
+// moe_large_comb runs k_sdown over row ranges after it (the workspace holds y, the pair lists, h_s and σ until the next
+// large call).
 
 namespace {
-constexpr int kMaxML = 8192;
+constexpr int kMaxML = 8192;                             // rows a call by default (moe_reserve_rows: up to kMaxML16)
+constexpr int kMaxML16 = 16384;                          // P4301 moe_pf16: a 16K prompt chunk in one call
 constexpr int LBT = 64;                                  // token tile (router, gate/up, routed down)
-constexpr int kMaxPairsL = kMaxML * kTopK;               // 81,920
-constexpr int kMaxTilesL = kExperts + kMaxPairsL / LBT;  // ≥ Σ_e ceil(rows_e / 64)
-constexpr int kMaxBlkL = kMaxML / 64;                    // 64-row plan blocks
+int g_lw_rows = kMaxML;                                  // the workspace's rows (set before the first moe_upload)
 constexpr int UP_ST = 3;                                 // gate/up cp.async stages (4 k-steps each)
 constexpr int DN_NS = 4;                                 // routed down: CTAs per token tile (640 outputs each)
 constexpr int SD_BT = 32, SD_NS = 4;                     // shared down: rows per CTA, CTAs per row tile
@@ -40,7 +45,7 @@ struct LWs {
   unsigned long long* bmsk;   // [blk][512] rows of 64-row block blk using expert e
   int *bcnt, *bbase;          // [blk][512] popcount / rows of e in earlier blocks
   int *ecnt, *eoff;           // [512] rows per expert, first pair
-  int* tt;                    // [kMaxTilesL] routed token tiles: e·256 + tile index within e
+  int* tt;                    // [512 + pairs / 64] routed token tiles: e·256 + tile index within e
   int* meta;                  // [0] routed token tiles, [1] distinct experts
   int* utok;                  // [pairs] row of each pair (pairs sorted by expert, rows ascending)
   float* uw;                  // [pairs] its top-k weight
@@ -48,11 +53,21 @@ struct LWs {
   bf16* hr;                   // [pairs][320]
   bf16* hs;                   // [M][320]
   bf16* y;                    // [pairs][2560]
+  uint8_t* xq;                // P4300 (A4 calls): x as NVFP4 codes [M][1280] (k order of p4300_moe_pf_a4.cuh)
+  uint32_t* xs;               //   its ue4m3 block scales [M][40] (a 64-k segment's four)
+  uint8_t* hq;                //   h as NVFP4 codes [pairs][160]   (in h_r's memory: an A4 call writes no h_r)
+  uint32_t* hs4;              //   its block scales [pairs][8] (5 used)   (h_r's memory, after hq)
   void* base;
   size_t bytes;
+  int rows;                   // the most rows a call takes
 };
 LWs g_lw{};
 int g_lw_ref = 0;
+// P4502 moe_comb_lanes: the call whose last stage (shared down + combine) was left to moe_combine
+struct LDef {
+  const void* w = nullptr;
+  int M = 0;
+} g_ldef;
 
 struct LArgs {
   const bf16* v;
@@ -68,6 +83,9 @@ struct LArgs {
   float* topw_out;
   bf16 *dbg_routed, *dbg_shared;
   const float* rdelta = nullptr;  // loop layers (moe_forward_loop): fp32 [M][512] added to the bf16 logits, or null
+  const float4* a4s = nullptr;    // P4300: per expert {α_gate, α_up, g2, α_down} (MoeW::a4s)
+  float a4g1 = 0.f;               //   the FC1 input global scale
+  int r0 = 0;                     // P4502: k_sdown over rows [r0, r0 + M) of the call (0: the call's own M rows)
 };
 
 // ---- device helpers --------------------------------------------------------------------------------------------------
@@ -669,7 +687,7 @@ __global__ void __launch_bounds__(128, 2) k_sdown(LArgs a) {
   extern __shared__ __align__(128) uint8_t sm[];
   bf16* sse = reinterpret_cast<bf16*>(sm + SD_BT * I * 2);  // [32 rows][128 outputs]
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, r = lane >> 2, q = lane & 3;
-  const int T = blockIdx.x / SD_NS, part = blockIdx.x % SD_NS, t0 = SD_BT * T, cnt = min(SD_BT, a.M - t0);
+  const int T = blockIdx.x / SD_NS, part = blockIdx.x % SD_NS, t0 = a.r0 + SD_BT * T, cnt = min(SD_BT, a.r0 + a.M - t0);
   const int nj = (cnt + 7) >> 3;
   for (int c = tid; c < SD_BT * (I / 8); c += 128) {
     const int t = c / (I / 8), ch = c % (I / 8);
@@ -783,6 +801,7 @@ __global__ void __launch_bounds__(128, 2) k_sdown(LArgs a) {
 }
 
 #include "kernels/moe/p010_moe_down_tune.cuh"  // P2714: k_down_sup / k_sdown variants (namespace p010)
+#include "kernels/moe/p4300_moe_pf_a4.cuh"     // P4300: the A4 routed experts (namespace a4)
 
 // tests: h_s → B-fragment order (the decode path's debug layout)
 __global__ void k_hperm(const bf16* hs, bf16* dst, int M) {
@@ -793,24 +812,30 @@ __global__ void k_hperm(const bf16* hs, bf16* dst, int M) {
 // ---- host ------------------------------------------------------------------------------------------------------------------
 void lw_acquire() {
   if (g_lw_ref++) return;
+  const size_t R = size_t(g_lw_rows), P = R * kTopK, NBK = R / 64, NT = kExperts + P / LBT;
   size_t off = 0;
   auto take = [&](size_t bytes) {
     const size_t o = off;
     off += (bytes + 255) & ~size_t(255);
     return o;
   };
-  const size_t o_lg = take(sizeof(bf16) * kMaxML * kExperts), o_tki = take(4 * kMaxPairsL), o_tkw = take(4 * kMaxPairsL),
-               o_sig = take(4 * kMaxML), o_bm = take(8 * kMaxBlkL * kExperts), o_bc = take(4 * kMaxBlkL * kExperts),
-               o_bb = take(4 * kMaxBlkL * kExperts), o_ec = take(4 * kExperts), o_eo = take(4 * kExperts),
-               o_tt = take(4 * kMaxTilesL), o_meta = take(16), o_ut = take(4 * kMaxPairsL), o_uw = take(4 * kMaxPairsL),
-               o_tp = take(4 * kMaxPairsL), o_hr = take(sizeof(bf16) * kMaxPairsL * I), o_hs = take(sizeof(bf16) * kMaxML * I),
-               o_y = take(sizeof(bf16) * kMaxPairsL * H);
+  const size_t o_lg = take(sizeof(bf16) * R * kExperts), o_tki = take(4 * P), o_tkw = take(4 * P), o_sig = take(4 * R),
+               o_bm = take(8 * NBK * kExperts), o_bc = take(4 * NBK * kExperts), o_bb = take(4 * NBK * kExperts),
+               o_ec = take(4 * kExperts), o_eo = take(4 * kExperts), o_tt = take(4 * NT), o_meta = take(16),
+               o_ut = take(4 * P), o_uw = take(4 * P), o_tp = take(4 * P), o_hr = take(sizeof(bf16) * P * I),
+               o_hs = take(sizeof(bf16) * R * I), o_y = take(sizeof(bf16) * P * H), o_xq = take(R * (H / 2)),
+               o_xs = take(4 * R * (H / 64));
+  // hq / hs4 (A4 calls) in h_r's memory (W4A16 calls): [pairs][160] + [pairs][32] ≤ [pairs][640] (the router's fp32
+  // stash there too: [M][512] · 4 ≤ [pairs][640], read back by k_router before any gate/up writes)
+  const size_t o_hq = o_hr, o_h4 = o_hr + ((P * (I / 2) + 255) & ~size_t(255));
+  static_assert(I / 2 + 32 + 1 <= 2 * I && kExperts * 4 <= kTopK * 2 * I, "A4 h / router stash inside h_r");
   uint8_t* b = nullptr;
   CUDA_CHECK(cudaMalloc(&b, off));
   CUDA_CHECK(cudaMemset(b, 0, off));
   LWs& w = g_lw;
   w.base = b;
   w.bytes = off;
+  w.rows = int(R);
   w.logits = reinterpret_cast<bf16*>(b + o_lg);
   w.tki = reinterpret_cast<int*>(b + o_tki);
   w.tkw = reinterpret_cast<float*>(b + o_tkw);
@@ -828,6 +853,11 @@ void lw_acquire() {
   w.hr = reinterpret_cast<bf16*>(b + o_hr);
   w.hs = reinterpret_cast<bf16*>(b + o_hs);
   w.y = reinterpret_cast<bf16*>(b + o_y);
+  w.xq = b + o_xq;
+  w.xs = reinterpret_cast<uint32_t*>(b + o_xs);
+  w.hq = b + o_hq;
+  w.hs4 = reinterpret_cast<uint32_t*>(b + o_h4);
+  a4::setup();
   CUDA_CHECK(cudaFuncSetAttribute(k_router, cudaFuncAttributeMaxDynamicSharedMemorySize, RT_SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(k_up, cudaFuncAttributeMaxDynamicSharedMemorySize, UpL<true>::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(k_down_sup, cudaFuncAttributeMaxDynamicSharedMemorySize, DS_SMEM));
@@ -844,13 +874,16 @@ void lw_release() {
 // routed token tiles: Σ_e ceil(rows_e/64) ≤ (10M + 63·min(512, 10M)) / 64
 int max_tiles(int M) { return (kTopK * M + (LBT - 1) * std::min(kExperts, kTopK * M)) / LBT + 1; }
 
-// stage = -1: whole call; else only launches [0, stage] (tests: per-kernel timing)
+// ev (tests): an event before each launch and after the last (per-kernel timing). defer (P4502): the call stops after
+// the routed down — the shared down + combine of its rows are moe_large_comb's (lane by lane, the workspace kept).
 void moe_large(const MoeW* m, const bf16* v, bf16* out, int M, int* topk_out, float* topw_out, const MoeDbg& dbg,
-               cudaStream_t s, cudaEvent_t* ev = nullptr, const MoeLoopX& lx = {}) {
+               cudaStream_t s, cudaEvent_t* ev = nullptr, const MoeLoopX& lx = {}, bool a4 = false, bool defer = false) {
   LArgs a{v, out, M, m->ex, m->gs, m->rt, m->sw13, m->ss13, m->sw2, m->ss2, m->sg, g_lw, topk_out, topw_out,
           dbg.routed, dbg.shared};
   if (lx.zero_shared) a.sw2 = g_zsw2, a.ss2 = g_zss2;  // loop layers: the shared term 0 (out = the routed sum)
   a.rdelta = lx.rdelta;
+  a.a4s = m->a4s, a.a4g1 = m->a4g1;
+  g_ldef = defer ? LDef{m, M} : LDef{};
   const int nb = cdiv(M, 64), mt = max_tiles(M);
   int k = 0;
   auto mark = [&] {
@@ -865,14 +898,23 @@ void moe_large(const MoeW* m, const bf16* v, bf16* out, int M, int* topk_out, fl
   mark();
   k_place<<<nb, 256, 0, s>>>(a);
   mark();
-  k_up<<<mt * 5, 128, UpL<true>::SMEM, s>>>(a);
-  mark();
   const bool p10 = patch::on(patch::moe_down_tune);
-  if (p10) p010::down_sup(a, mt * DN_NS, nb * 5, s);
-  else k_down_sup<<<mt * DN_NS + nb * 5, 128, DS_SMEM, s>>>(a, mt * DN_NS, nb * 5);
+  if (a4) {  // P4300: x → NVFP4 once a row, routed gate/up and down W4A4 (the shared gate/up items as below)
+    a4::qx(a, s);
+    a4::up(a, mt, s);
+    mark();
+    a4::down_sup(a, mt * DN_NS, nb * 5, s);
+  } else {
+    k_up<<<mt * 5, 128, UpL<true>::SMEM, s>>>(a);
+    mark();
+    if (p10) p010::down_sup(a, mt * DN_NS, nb * 5, s);
+    else k_down_sup<<<mt * DN_NS + nb * 5, 128, DS_SMEM, s>>>(a, mt * DN_NS, nb * 5);
+  }
   mark();
-  if (p10) p010::sdown(a, M, s);
-  else k_sdown<<<cdiv(M, SD_BT) * SD_NS, 128, SD_SMEM, s>>>(a);
+  if (!defer) {
+    if (p10) p010::sdown(a, M, s);
+    else k_sdown<<<cdiv(M, SD_BT) * SD_NS, 128, SD_SMEM, s>>>(a);
+  }
   mark();
   CUDA_CHECK(cudaGetLastError());
   if (dbg.logits) CUDA_CHECK(cudaMemcpyAsync(dbg.logits, g_lw.logits, sizeof(bf16) * M * kExperts, cudaMemcpyDeviceToDevice, s));
@@ -881,5 +923,18 @@ void moe_large(const MoeW* m, const bf16* v, bf16* out, int M, int* topk_out, fl
     CUDA_CHECK(cudaGetLastError());
   }
   if (dbg.n_experts) CUDA_CHECK(cudaMemcpyAsync(dbg.n_experts, g_lw.meta + 1, sizeof(int), cudaMemcpyDeviceToDevice, s));
+}
+
+// P4502: the deferred call's shared down + combine over its rows [r0, r0 + n) — k_sdown / P2714's form as the whole call
+// runs it, its 32-row tiles from r0 (a row's outputs depend only on that row: the same bits in any split)
+void moe_large_comb(const MoeW* m, bf16* out, int r0, int n, cudaStream_t s) {
+  if (g_ldef.w != m || r0 < 0 || n < 1 || r0 + n > g_ldef.M)
+    qlog::fail("moe", "combine rows [%d, %d) without its deferred call (M %d)", r0, r0 + n, g_ldef.w == m ? g_ldef.M : 0);
+  LArgs a{nullptr, out, n, m->ex, m->gs, m->rt, m->sw13, m->ss13, m->sw2, m->ss2, m->sg, g_lw, nullptr, nullptr,
+          nullptr, nullptr};
+  a.r0 = r0;
+  if (patch::on(patch::moe_down_tune)) p010::sdown(a, n, s);
+  else k_sdown<<<cdiv(n, SD_BT) * SD_NS, 128, SD_SMEM, s>>>(a);
+  CUDA_CHECK(cudaGetLastError());
 }
 }  // namespace

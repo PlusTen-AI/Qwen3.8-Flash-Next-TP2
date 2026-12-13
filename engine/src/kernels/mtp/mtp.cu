@@ -112,7 +112,34 @@ __global__ void k_gather8(const uint2* src, const int* idx, uint2* dst, int n8) 
   for (int i = threadIdx.x; i < n8; i += blockDim.x) d[i] = s[i];
 }
 
+// P809 on P019 records: one warp a row; the two halves' 2 × kSparseK candidates, w = ⌊exp(x − m)·2^32⌋ (m: the larger
+// top entry — the argmax's logit), an integer sum (lane-strided, xor tree: the same value on every rank)
+__global__ void __launch_bounds__(32) k_conf_cands(const SparseCand* c, int ld, const float* temp, float* prob) {
+  const int r = blockIdx.x;
+  if (temp[r] > 0.f) return;
+  const SparseCand* a = c + size_t(r) * kSparseRec;
+  const SparseCand* b = c + (size_t(ld) + r) * kSparseRec;
+  const float m = fmaxf(a[0].x, b[0].x);
+  unsigned long long w = 0;
+  for (int i = threadIdx.x; i < 2 * kSparseK; i += 32) {
+    const float d = (i < kSparseK ? a[i] : b[i - kSparseK]).x - m;
+    w += d <= 0.f ? (unsigned long long)(expf(d) * 4294967296.f) : 0ull;  // (a NaN weighs 0)
+  }
+#pragma unroll
+  for (int o = 16; o; o >>= 1) w += __shfl_xor_sync(~0u, w, o);
+  if (threadIdx.x == 0) {
+    const unsigned long long one = 1ull << 32;
+    prob[r] = float(double(one) / double(w > one ? w : one));
+  }
+}
+
 }  // namespace
+
+void mtp_conf_cands(const SparseCand* cands, int ld, int R, const float* temp, float* prob, cudaStream_t s) {
+  if (R <= 0) return;
+  k_conf_cands<<<R, 32, 0, s>>>(cands, ld, temp, prob);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 void gemma_norm(const bf16* x, const bf16* w, bf16* y, int M, int D, cudaStream_t s) {
   if (M <= 0) return;
