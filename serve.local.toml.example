@@ -29,9 +29,10 @@ weights = "/home/user/models/Qwen3.8-Flash-Next-FP4-Local"
 # max_tokens = 131072               # reply tokens of a request that sends no max_tokens (0 = all the room left)
 # memory_free_gib = 15              # memory left free on each machine after the KV pool
 # kv_pool_gib = 0                   # cap on the KV pool (0 = all the room)
+# fetch_urls = false                # also fetch http(s):// media URLs, public addresses only (else data: URLs only)
 
 # [decode]
-# drafts = 4                        # MTP drafts a round, 1 … 15 (0.1.7's server.draft_depth)
+# drafts = 13                       # MTP drafts a round at most, 1 … 15 (0.1.7's server.draft_depth)
 # copy = true                       # copy rounds when a reply repeats text of its history (file rewrites, echoed code)
 
 # [thinking]
@@ -42,7 +43,6 @@ weights = "/home/user/models/Qwen3.8-Flash-Next-FP4-Local"
 
 # [vision]
 # enabled = true                    # image / video input (the vision tower on both machines)
-# fetch_urls = false                # also fetch http(s):// media URLs (else data: URLs only)
 
 # [loop]
 # adapter = ""                      # the loop adapter (README "Loop adapter"), a community fine-tune: "" = off (the

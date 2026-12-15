@@ -13,7 +13,8 @@ Prompt: golden/prompts.json "code" (558 tokens, the chat template, thinking). Pe
      every LoRA site of every pass and of the coda — the delta from the site's own input (fp32 reference, the
      reference's bf16 serving path as the yardstick) and where it was added (ly = bf16(lb + ld))
   B  --decode greedy decode steps with taps (row 0): the same checks on the decode kernels and the passes' caches
-  C  the cached path: the prompt less 16 as one step, then 16 single steps (slot 1) — logits against A, bitwise
+  C  the cached path: the prompt less 16 as one step, then 16 single prompt-kind steps (slot 1) — logits against A,
+     bitwise (prompt kind like A's rows: P4300 runs prompt rows' routed experts W4A4, decode rows' W4A16)
   D  greedy MTP rounds against plain greedy decoding from the prompt's end (--greedy tokens): identical
   T=1  the stock model: the MTP rounds' tokens = golden.json spec_tokens (the same calls as golden/qwen_golden.py)
   across T  the prelude's and pass 0's streams of A bitwise the same for every T; the prompt's next-token NLL, KL and
@@ -207,13 +208,16 @@ for T in RUN:
     for i in range(a.decode):
         lg, _ = taps_step(D_, [tok], [p], [0], [0, 1], [0], T, f"B{i}")
         tok, p = int(lg[-1].argmax()), p + 1
-    # C: the cached path on slot 1 against A
+    # C: the cached path on slot 1 against A — the last 16 prompt rows as single prompt-kind (LAST) steps: A's rows are
+    # prompt rows, and P4300 moe_pf_a4 (on) runs prompt rows' routed experts W4A4, decode rows' W4A16 — a DECODE step
+    # here would compare two expert forms (and leave slot 1's last 16 cache rows in the other form for D)
     cut = n - 16
     E.step(L_, ids[:cut], list(range(cut)), [1], [0, cut], False, [])
-    lgC = torch.stack([E.step(D_, [ids[q]], [q], [1], [0, 1], False, [])[-1] for q in range(cut, n)])
+    lgC = torch.stack([E.step(L_, [ids[q]], [q], [1], [0, 1], False, [])[-1] for q in range(cut, n)])
     same = torch.equal(lgC.view(torch.int32), lgA[cut:n].view(torch.int32))
     dC = (lgC - lgA[cut:n]).abs().max().item()
-    say(f"T={T} C: cached path (one step of {cut}, 16 single steps) against A: bitwise {same} · max |Δ| {dC:.3g}")
+    say(f"T={T} C: cached path (one step of {cut}, 16 single prompt-kind steps) against A: bitwise {same} · max |Δ| "
+        f"{dC:.3g}")
     if not same:
         fails.append(f"T={T} C cached path max |Δ| {dC:.3g}")
     # D: plain greedy (slot 1 on from C) against greedy MTP rounds (slot 0 again)

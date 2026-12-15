@@ -4,6 +4,7 @@
 #include "kernels/loop/loop.h"
 
 #include "core/log.h"
+#include "kernels/moe/route_row.cuh"  // the shared expert gate (k_shared_combine): the router's own code
 
 namespace q38 {
 
@@ -298,25 +299,9 @@ __global__ void __launch_bounds__(128) k_lora_up(const bf16* mid, int R, UpSegs 
 __global__ void __launch_bounds__(256) k_shared_combine(const bf16* v, const bf16* sg, const bf16* dn, bf16* bo) {
   __shared__ float sig;
   const int tok = blockIdx.x, lane = threadIdx.x & 31;
-  if (threadIdx.x < 32) {  // k_route's shared gate: lane L adds chunks L, L + 32, … (8 values each, FMA in order), xor tree
-    float d = 0.f;
-    const uint4* xv = reinterpret_cast<const uint4*>(v + size_t(tok) * H);
-    const uint4* gv = reinterpret_cast<const uint4*>(sg);
-#pragma unroll
-    for (int i = 0; i < H / 256; i++) {
-      const uint4 x = xv[lane + 32 * i], gq = gv[lane + 32 * i];
-      const uint32_t xs[4] = {x.x, x.y, x.z, x.w}, gw[4] = {gq.x, gq.y, gq.z, gq.w};
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs[j]));
-        const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gw[j]));
-        d = fmaf(xf.x, gf.x, d);
-        d = fmaf(xf.y, gf.y, d);
-      }
-    }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(~0u, d, o);
-    if (lane == 0) sig = bf16r(1.0f / (1.0f + expf(-bf16r(d))));
+  if (threadIdx.x < 32) {  // k_route's shared gate (kernels/moe/route_row.cuh: one code for every path; plain loads)
+    const float g = route::shared_gate<false>(v + size_t(tok) * H, sg, lane);
+    if (lane == 0) sig = g;
   }
   __syncthreads();
   const float sg_ = sig;

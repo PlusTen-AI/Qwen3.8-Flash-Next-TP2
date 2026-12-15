@@ -13,18 +13,25 @@ full kernels bitwise on halved rows (dense markers exactly where the sparse cond
 Statistics: Pearson chi-square over the bins expecting ≥ 5 (the rest pooled into one bin, or — if the pool expects
 < 5 — a Poisson upper-tail test of its count), p-value from the regularised incomplete gamma; a case passes at
 p ≥ 1e-4 (seeds are fixed, so every run draws the same numbers). TV is shown next to its noise level √(bins / n).
-"""
+
+Common (kernels/sample, tests/bind/sample.cpp; no weights, one GPU — tools/common_check.sh runs it when kernels/sample
+changes, with test_penalty.py):
+  python3 engine/tests/test_sample.py [-k pattern] [--no-time]     (--no-time: the *_perf tests left out)
+A test takes a ctx (ext(family, sources), detail(text); a model's run_tests.py may pass its own, with a golden dump:
+then the "reference rows" are its decode steps' logits) and returns {"ok", "msg"}. Without a dump the reference rows
+are _synthetic_rows' decode-like rows (fixed seed). V is the rows' width (any V: the kernels take it per call)."""
 import math
 import os
+import sys
 
 import torch
-from safetensors import safe_open
 
 V = 248320
 INF = float("inf")
 F64 = torch.float64
 LOGITS = "language_model.logits_processor#0.out"
 P_MIN = 1e-4
+N_SYNTH = 64
 _m = None
 _real = None
 
@@ -32,7 +39,8 @@ _real = None
 def _mod(ctx):
     global _m
     if _m is None:
-        _m = ctx.ext("sample", ["src/kernels/sample/sample.cu", "src/kernels/sample/penalty.cu", "src/model/patches.cc"])
+        _m = ctx.ext("sample", ["src/kernels/sample/sample.cu", "src/kernels/sample/penalty.cu",
+                                "src/kernels/sample/p809_greedy_conf.cu", "src/model/patches.cc"])
     return _m
 
 
@@ -48,16 +56,37 @@ class _Block:
         self.m.block(self.prev)
 
 
+def _synthetic_rows(n=N_SYNTH):
+    """n decode-like fp32 logit rows [n, V] (CPU, fixed seed): a Gaussian body (σ 2) with a head of 1 … 12 tokens set
+    2 … 14 above the body's max (one dominant token, a few near ties, flatter heads) — every fourth row a flat one (σ 1,
+    no head)."""
+    g = torch.Generator().manual_seed(20261214)
+    x = torch.randn(n, V, generator=g) * 2.0
+    for r in range(n):
+        if r % 4 == 3:
+            x[r] *= 0.5
+            continue
+        h = int(torch.randint(1, 13, (1,), generator=g))
+        ids = torch.randperm(V, generator=g)[:h]
+        top = float(x[r].max())
+        x[r, ids] = top + 2.0 + torch.rand(h, generator=g).sort(descending=True).values * 12.0
+    return x
+
+
 def _real_rows(ctx):
-    """fp32 logits rows of the reference's decode steps (golden dump), [n, V] on the GPU."""
+    """fp32 logit rows [n, V] on the GPU: the reference's decode steps when ctx has a golden dump (ctx.golden: a model's
+    run_tests.py), else _synthetic_rows."""
     global _real
     if _real is None:
         rows = []
-        for k in ctx.golden.decode_steps():
-            with safe_open(os.path.join(ctx.golden.dir, f"step{k:04d}.safetensors"), "pt", device="cpu") as f:
-                if LOGITS in f.keys():
-                    rows.append(f.get_tensor(LOGITS).float().reshape(-1, V)[-1])
-        _real = torch.stack(rows).cuda()
+        g = getattr(ctx, "golden", None)
+        if g is not None:
+            from safetensors import safe_open
+            for k in g.decode_steps():
+                with safe_open(os.path.join(g.dir, f"step{k:04d}.safetensors"), "pt", device="cpu") as f:
+                    if LOGITS in f.keys():
+                        rows.append(f.get_tensor(LOGITS).float().reshape(-1, V)[-1])
+        _real = (torch.stack(rows) if rows else _synthetic_rows()).cuda()
     return _real
 
 
@@ -1842,3 +1871,48 @@ def test_p019_perf(ctx):
                    for nm in ("all", "mixed"))
     return {"ok": True, "msg": f"µs: sample_cands (L2/DRAM) {c} · sample full→sparse {s} · accept k=4 (20,.95) P016 "
             f"full→sparse {a}"}
+
+
+class Ctx:
+    """the standalone ctx: bindings through engine/tests/ext.py, details on stdout (indented)"""
+    def ext(self, family, sources):
+        import ext
+        return ext.load(family, sources, log=f"/tmp/build-{family}.log")
+
+    def detail(self, text):
+        print("    " + text.rstrip().replace("\n", "\n    "), flush=True)
+
+
+def run(mods, argv=None):
+    """every test_* of mods (in order), one line each; exit 1 when one fails or raises"""
+    import argparse
+    import time
+    import traceback
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-k", default="", help="only the tests whose name contains this")
+    ap.add_argument("--no-time", action="store_true", help="leave out the *_perf tests (timing only)")
+    a = ap.parse_args(argv)
+    ctx, n_ok, bad = Ctx(), 0, []
+    for mod in mods:
+        for name in sorted(n for n in dir(mod) if n.startswith("test_") and callable(getattr(mod, n))):
+            full = f"{mod.__name__.removeprefix('test_')}.{name[5:]}"
+            if (a.k and a.k not in full) or (a.no_time and name.endswith("_perf")):
+                continue
+            t0 = time.time()
+            try:
+                r = getattr(mod, name)(ctx) or {"ok": True, "msg": ""}
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                r = {"ok": False, "msg": f"{type(e).__name__}: {str(e)[:200]}"}
+            print(f"[test] {full}: {'ok' if r['ok'] else 'FAILED'} · {r['msg']} · {time.time() - t0:.1f} s", flush=True)
+            n_ok += bool(r["ok"])
+            if not r["ok"]:
+                bad.append(full)
+    print(f"[test] passed {n_ok} · failed {len(bad)}{' (' + ', '.join(bad) + ')' if bad else ''}", flush=True)
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_sample  # (the module itself, so test_penalty's import shares its binding and rows)
+    run([test_sample])

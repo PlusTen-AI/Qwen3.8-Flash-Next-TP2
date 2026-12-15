@@ -132,7 +132,9 @@ void Engine::mtp_upload() {
 // sequence 89 … 98 tok/s) → θ = λ·ΔT ≈ 0.30; r ≈ 0.75 (the next draft's acceptance after accepted ones: code ~0.9,
 // prose ~0.65 in the same log's rounds) → th = θ / r ≈ 0.40 for every draft. One rule for every temperature: greedy
 // sequences read th too (thg is not read here). Rounds of ≥ 3 sequences keep rule.fixed (4) whole — the rule inside it
-// (P3005) gave no more there (retired).
+// (P3005) gave no more there (retired). These are the engine's defaults; the server hands the same numbers as
+// draft_init's th / fixed / solo (server/model.py SPEC_TH / SPEC_FIXED / SPEC_SOLO, [decode] spec_* settings) and the
+// binding sets them over these (Q38_SPEC_TH wins over th).
 namespace {
 constexpr int kRuleFixed = 4, kRuleSolo = 2;
 constexpr float kRuleTh = 0.40f;
@@ -333,7 +335,15 @@ bool Engine::chain(const std::vector<SpecSeq*>& q, const std::vector<int>& nd, c
   Mtp& m = *mtp_;
   const int B = int(q.size()), ND = c_.ndraft;
   const bool batch = B <= kGraphRows && patch::on(patch::step_graph);
-  const SpecRule& R = spec->rule;
+  // P684 by round size (th_seqs, empty: rule.th as it is): this round's threshold for every draft — the same formula
+  // θ = λ·ΔT / r with the round's own λ (tokens a ms of all B sequences) and ΔT (a verify row at B, a chain step)
+  SpecRule Rb = spec->rule;
+  if (!th_seqs.empty()) {
+    const float t = th_seqs[size_t(std::min(B, int(th_seqs.size())) - 1)];
+    if (t > 0.f)
+      for (int j = 2; j <= kSpecRuleMax; j++) Rb.th[j] = t;
+  }
+  const SpecRule& R = Rb;
   auto valued = [&](int n) { return R.th[n + 1] > 0.f && R.th[n + 1] <= 1.f; };  // the decision for draft n + 1 reads qp
   // P809: a greedy rule sequence with a decision that reads values — its draws' probabilities = its argmax's at
   // temperature 1 (sample_rows gives 1 for a greedy row)

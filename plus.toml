@@ -1,5 +1,5 @@
 # plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
-# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py, engine/CMakeLists.txt:
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py:
 # -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
 # 0.1.7's names (q38 / Q38_ / qwen38-…), kept: the deployed recipe, containers, metrics and settings use them.
 short = "q38"                       # C++ namespace q38, metric prefix q38_, extensions q38_<family>
@@ -25,12 +25,16 @@ overrides = [
 ]
 # common files this engine's repo does not have (tools/export.sh leaves them out): the tests of the kernel libraries
 # it does not build (gemm, moe_common, latent, idxsel, mhc — their headers stay, except idxsel's: it does not compile
-# here); the expert library's EXL3 policy and its test binding (no EXL3 weights here). The frame (core program /
-# cache / spec / stage / step / lanes, kernels/misc) is this engine's since update #4.
+# here, nor do its GLM score kernels score.cuh / p640_score.cuh / p645_dec.cuh); the expert library's EXL3 policy and
+# its test binding (no EXL3 weights here). The frame (core program / cache / spec / stage / step / lanes, kernels/misc)
+# is this engine's since update #4.
 omit = [
   "engine/src/kernels/expert/fmt_exl3.cuh",
   "engine/src/kernels/idxsel/idxsel.cuh",
   "engine/src/kernels/idxsel/idxsel.h",
+  "engine/src/kernels/idxsel/score.cuh",
+  "engine/src/kernels/idxsel/p640_score.cuh",
+  "engine/src/kernels/idxsel/p645_dec.cuh",
   "engine/tests/bind/exl3lib.cpp",
   "engine/tests/bind/exl3lib_k.cu",
   "engine/src/kernels/exl3/exl3_dense.h",

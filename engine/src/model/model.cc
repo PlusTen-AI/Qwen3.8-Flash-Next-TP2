@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "core/mem.h"
 #include "core/stage.h"
 #include "kernels/loop/loop.h"
 #include "kernels/misc/misc.h"
@@ -34,29 +35,6 @@
 namespace q38 {
 
 namespace {
-double mem_available_gib() {
-  FILE* f = std::fopen("/proc/meminfo", "r");
-  if (!f) qlog::fail("kv pool", "cannot read /proc/meminfo");
-  char k[64], u[8];
-  long v = -1, x;
-  while (std::fscanf(f, "%63s %ld %7s", k, &x, u) == 3)
-    if (!std::strcmp(k, "MemAvailable:")) v = x;
-  std::fclose(f);
-  if (v < 0) qlog::fail("kv pool", "no MemAvailable in /proc/meminfo");
-  return v / 1048576.0;
-}
-// [rank 0's v, rank 1's v]: a 4-byte all-gather on s (both ranks call it)
-std::vector<double> both_ranks(Comm& c, float v, cudaStream_t s) {
-  float* d = nullptr;  // (no legacy-stream memset: every byte is written on s before it is read)
-  CUDA_CHECK(cudaMalloc(&d, 3 * sizeof(float)));
-  CUDA_CHECK(cudaMemcpyAsync(d + 2, &v, 4, cudaMemcpyHostToDevice, s));
-  c.all_gather_f32(d + 2, d, 1, s);
-  float h[2];
-  CUDA_CHECK(cudaMemcpyAsync(h, d, 8, cudaMemcpyDeviceToHost, s));
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  CUDA_CHECK(cudaFree(d));
-  return {double(h[0]), double(h[1])};
-}
 constexpr long kSlack = 64;  // positions mapped past a reservation (kernels read a tile past a row's own position)
 // the most rows the moe op takes as one call (the lanes' barrier): kCall, or with P4301 the workspace's rows while the
 // lanes' all-reduces are issued lane by lane (P673 or P4502) — read as plans are built and by step()
@@ -149,7 +127,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   // PLE window; records: the window before a verify (rows 0 … 8) and the verify's conv inputs (rows 9 …)
   k_ple_ = cache_->state_kind("ple", kPleWin * kPleRow, 1, 0, kPleRow, kPleWin + kGdnRecRows);
   if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room — the same on both ranks
-    const auto f = both_ranks(*comm_, float(mem_available_gib()), s_);
+    const auto f = all_ranks(*comm_, float(mem_available_gib()), s_);
     size_t want = cache_->need(c_.ctx) * c_.slots + 64;
     if (double(want) * 2 / 1024 > std::min(f[0], f[1]) - 20.0)
       want = cache_->need(std::min<long>(c_.ctx, c_.max_rows + 2L * c_.logit_rows + 128)) * c_.slots + 64;
@@ -1198,14 +1176,14 @@ long Engine::ckpt_share(int dst, int id) {
   return q;
 }
 
-std::vector<double> Engine::mem_free() { return both_ranks(*comm_, float(mem_available_gib()), s_); }
+std::vector<double> Engine::mem_free() { return q38::mem_free(*comm_, s_); }
 
 size_t Engine::kv_pool_init(double reserve_gib, double rank0_gib, double max_gib) {
   if (!pool_) return 0;
   // each rank's room for the caches: its MemAvailable + the pool it holds now less what it keeps; the smaller one
   // decides on both ranks, so both take the same chunk count
   const double held = double(cache_->total_chunks()) * KvPool::kChunk / 1073741824.0;
-  const auto f = both_ranks(*comm_, float(mem_available_gib() + held - reserve_gib - (c_.rank == 0 ? rank0_gib : 0.0)), s_);
+  const auto f = all_ranks(*comm_, float(mem_available_gib() + held - reserve_gib - (c_.rank == 0 ? rank0_gib : 0.0)), s_);
   double gib = std::min(f[0], f[1]);
   if (max_gib > 0) gib = std::min(gib, max_gib);
   const size_t want = gib > 0 ? size_t(gib * 1073741824.0 / KvPool::kChunk) : 0;

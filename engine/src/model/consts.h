@@ -22,6 +22,9 @@ constexpr int kGdnKHeads = 16, kGdnVHeads = 48, kGdnDk = 128, kGdnDv = 128, kGdn
 constexpr int kQHeads = 24, kKvHeads = 2, kHeadDim = 256, kRotDim = 64;
 constexpr int kIdxHeads = 4, kIdxDim = 128, kIdxRatio = 4, kIdxBudgetBlocks = 512;  // 2048 tokens
 constexpr float kEps = 1e-6f;
+// the EOS id of the PLE n-gram (248044, one of generation_config.json's eos ids): the predecessors before a sequence
+// (model.cc step) and the kernel's rule behind an EOS (kernels/hc ng_id) — one constant for both
+constexpr int kEos = 248044;
 inline bool is_qsa_layer(int i) { return i % 4 == 3; }
 
 // ---- number formats (device) -------------------------------------------------------------------------------------

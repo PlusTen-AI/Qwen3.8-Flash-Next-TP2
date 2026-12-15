@@ -9,7 +9,6 @@
 
 namespace q38 {
 
-inline constexpr int kEos = 248044;
 inline const std::string kP = "model.language_model.";
 inline constexpr int kGdnLayers = 36, kQsaLayers = 12;  // every 4th of the 48 layers is QSA
 inline constexpr int kX = kStreams * kHidden;           // multi-stream row (10,240)

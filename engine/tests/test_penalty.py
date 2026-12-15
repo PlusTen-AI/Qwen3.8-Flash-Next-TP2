@@ -11,6 +11,8 @@ Penalties: the seen-token state after reset / prompt / add (spec_accept's layout
 Python reference; penalize_rows == a CPU fp32 reference of sample.h's formulas bitwise (full rows and vocab halves,
 extras = drafts with repeats / prompt / output / new / out-of-range ids, r < 1 and > 1, f, p of both signs, sequences
 off or without state untouched), == vLLM's formulas up to the sign of zero; timing.
+Common, one GPU, no weights: python3 engine/tests/test_penalty.py [-k pattern] [--no-time] (the rows and the runner are
+test_sample.py's: synthetic reference rows unless a model's ctx brings a golden dump).
 """
 import math
 import os
@@ -758,3 +760,8 @@ def test_pen_perf(ctx):
     return {"ok": True, "msg": f"penalize_rows µs (8 sequences × ~{min(uniq) // 1000}K distinct tokens): R=20 full "
             f"rows {res[('R20', 'V')]:.1f} · half {res[('R20', 'Vh')]:.1f} · R=128 {res[('R128', 'V')]:.1f} / "
             f"{res[('R128', 'Vh')]:.1f} · all off {res[('R20', 'off')]:.1f} (graph of 50 calls, best)"}
+
+
+if __name__ == "__main__":  # python3 engine/tests/test_penalty.py [-k pattern] [--no-time] (test_sample.run)
+    import test_penalty
+    ts.run([test_penalty])

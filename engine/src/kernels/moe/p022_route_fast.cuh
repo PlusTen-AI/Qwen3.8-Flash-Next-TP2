@@ -74,17 +74,6 @@ __device__ __forceinline__ void top3(const float (&p)[16], unsigned& u0, int& i0
   }
 }
 
-// route_tail's lane_best: the lane's best untaken entry (largest p bits, lowest index on equal bits)
-__device__ __forceinline__ void lane_best(const float (&p)[16], unsigned taken, unsigned& bp, int& bi) {
-  bp = 0;
-  bi = 16;
-#pragma unroll
-  for (int i = 0; i < 16; i++) {
-    const unsigned u = __float_as_uint(p[i]);
-    if (!((taken >> i) & 1) && (bi == 16 || u > bp)) { bp = u; bi = i; }
-  }
-}
-
 // K-third partial layout in Args::rpart: entry e = lane + 32·i of row tok, third q at ((tok·3 + q)·4 + i/4)·128 +
 // lane·4 + i%4 — the tail's lane reads its 16 entries of a third with four 16-byte loads
 __host__ __device__ __forceinline__ int part_at(int tok, int q, int i, int lane) {
@@ -126,23 +115,10 @@ __device__ void tail(const Args& a) {
       mx = fmaxf(mx, p[i]);
     }
     if (tok + NW < M) fetch(tok + NW);
-    // softmax: route_tail's operations in route_tail's order
-#pragma unroll
-    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-    float s = 0.f;
-#pragma unroll
-    for (int i = 0; i < 16; i++) {
-      p[i] = expf(p[i] - mx);
-      s += p[i];
-    }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-    const float rs = 1.0f / s;
-#pragma unroll
-    for (int i = 0; i < 16; i++) p[i] *= rs;
-    // top-10: route_tail's rounds (largest lane best, then the lowest id among equal bits); the lane best (bp, bi) is
-    // the head of the lane's top-3 list; a lane that gave its three heads takes route_tail's lane_best over its
-    // untaken entries (rare: a lane holds 16 of the 512)
+    route::softmax(p, mx);  // route_tail's softmax (route_row.cuh)
+    // top-10: route::top10's rounds (largest lane best, then the lowest id among equal bits) — its picks exactly; the
+    // lane best (bp, bi) is the head of the lane's top-3 list; a lane that gave its three heads takes route::lane_best
+    // over its untaken entries (rare: a lane holds 16 of the 512)
     unsigned bp, u1, u2, taken = 0;
     int bi, i1, i2, nv = 3;
     top3(p, bp, bi, u1, i1, u2, i2);
@@ -162,7 +138,7 @@ __device__ void tail(const Args& a) {
       }
       if (k >= 2 && k + 1 < kTopK && __any_sync(~0u, nv == 0))
         if (nv == 0) {
-          lane_best(p, taken, bp, bi);
+          route::lane_best(p, taken, bp, bi);
           nv = 1;
         }
       if (lane == k) wk = __uint_as_float(best);
@@ -231,25 +207,8 @@ __device__ void tail(const Args& a) {
 // k_route's shared expert gate of row tok (one warp): bf16(x·wg) → bf16(sigmoid), counted in sig_done
 __device__ __forceinline__ void shared_gate(const Args& a, int tok, int lane) {
   if (tok < a.M) {
-    float d = 0.f;
-    const uint4* xv = reinterpret_cast<const uint4*>(a.v + size_t(tok) * H);
-    const uint4* gv = reinterpret_cast<const uint4*>(a.sg);
-#pragma unroll
-    for (int i = 0; i < H / 256; i++) {
-      const uint4 x = __ldg(xv + lane + 32 * i), g = __ldg(gv + lane + 32 * i);
-      const uint32_t xs[4] = {x.x, x.y, x.z, x.w}, gw[4] = {g.x, g.y, g.z, g.w};
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs[j]));
-        const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gw[j]));
-        d = fmaf(xf.x, gf.x, d);
-        d = fmaf(xf.y, gf.y, d);
-      }
-    }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(~0u, d, o);
-    const float gl = bf16r(d);
-    if (lane == 0) a.sig[tok] = bf16r(1.0f / (1.0f + expf(-gl)));
+    const float sg = route::shared_gate<true>(a.v + size_t(tok) * H, a.sg, lane);  // k_route's (route_row.cuh)
+    if (lane == 0) a.sig[tok] = sg;
   }
   __syncwarp();
   if (lane == 0) {  // release: sig (lane 0's store) before the count

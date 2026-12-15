@@ -343,7 +343,7 @@ PleW* ple_upload(const Weights& W, int rank) {
     for (int i = 0; i < 3; i++) c.mul[i] = (unsigned long long)mu[i];
     for (int g = 0; g < kPleHeads; g++) c.size[g] = (unsigned long long)sz[g], c.off[g] = (unsigned long long)of[g];
     c.lo = half * rank, c.hi = half * (rank + 1);
-    c.eos = 248044;
+    c.eos = kEos;  // (model/consts.h: the step fills the predecessors before the sequence with it)
     float gs;
     auto b = W.slice(e + "ngram_embedding.weight_scale_2");
     std::memcpy(&gs, b.data(), 4);
