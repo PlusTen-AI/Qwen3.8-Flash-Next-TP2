@@ -49,7 +49,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.6.18** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.19** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored, at the precision NVIDIA's own serving recipe for this checkpoint runs them:
@@ -147,8 +147,9 @@ reused)
 | 512K | 109.2 s | 4,790 | 2.2 s |
 | 640K | 138.2 s | 4,669 | 2.1 s |
 
-- Prompts are read in 16,384-token chunks (3.3 s each at 128K); requests that are decoding run a round between chunks
-  (or between pieces of a chunk with `server.decode_chunk`).
+- Prompts are read in 16,384-token chunks (3.3 s each at 128K); while requests are decoding, a chunk is read in pieces
+  of 4,096 rows with a round after each (`server.decode_chunk`, `decode_rounds`); prompts that need several chunks are
+  read fewest rows left first (`server.prefill_shortest`).
 - Long-context recall ([checks/needle.py](checks/needle.py), 30 records a length): 30/30 up to 640K, the default window.
 
 ## What is checked
@@ -269,8 +270,10 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
 | defaults, 15 GiB kept free | 34.6 GiB | **~2.12M** | **3** |
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
-  running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
-  `finish_reason: length` only when the pool is full.
+  running requests' reservations; otherwise it waits. A longer reply takes more as it goes; when the pool is full it
+  pauses, and when no running reply can go on the request placed last is preempted — its caches given back, read
+  again from its prompt and reply so far when room frees, its stream going on with the same tokens; only a reply
+  running alone ends with `finish_reason: length` (`server.pool_full`).
 - **Prefix checkpoints** (`server.checkpoints`, 128, ≈ 55 MiB each, in free pool memory): while a prompt is read, its
   state is kept before its last row, at the start of its last message, 1,024 tokens before its end and every 8,192
   tokens (`server.checkpoint_every`). All slots share them, kept by recency like a prefix cache (never a slot's
@@ -306,16 +309,23 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
 | `server.context` | `655360` | Tokens a request (prompt + output); up to 1,048,576 (needs `model.yarn_factor` 4) |
 | `server.max_tokens` | `131072` | Reply tokens of a request that sends no `max_tokens` (0 = all the room left); a request's own value wins |
 | `server.chunk` | `16384` | Prompt rows a prefill step |
-| `server.decode_chunk` | `0` | While replies are written, read a prompt's chunks in pieces of this many rows (≥ 512) with a reply round between two (0 = whole chunks, the most throughput); the same output |
+| `server.decode_chunk`, `decode_rounds` | `4096`, `1` | While replies are written, read a prompt's chunks in pieces of this many rows (≥ 512) with this many reply rounds between two (0 = whole chunks, the most throughput); the same output |
 | `server.memory_free_gib`, `server.kv_pool_gib` | `15`, `0` | Memory left free on each machine after the pool; a cap on the pool (0 = all the room) |
 | `server.output_reserve` | `32768` | Output tokens a request is admitted with when `max_tokens` is larger or absent |
 | `server.checkpoints`, `checkpoint_every` | `128`, `8192` | Prefix checkpoints shared by all slots, and how often a prefill takes one (see above) |
 | `server.checkpoint_inside` | `true` | A checkpoint that falls inside a prompt step is saved by that step (its recurrent states copied at the point) instead of the step ending there; the same output |
 | `server.prefill_pack`, `prefill_gather_ms` | `true`, `30` | Prompts waiting at the same time share prefill steps (each with the bits it has alone); a burst's first prompt waits up to this many ms for the others still being tokenized |
+| `server.prefill_gather_idle_ms` | `40` | On an idle server (nothing decoding) a new prompt's first read waits until this many ms after it came, so a burst whose requests arrive tens of ms apart is read together; a lone request on an idle server waits this long (0 = off); the same output |
+| `server.prefill_shortest` | `2` | Prompts that need several chunks are read fewest rows left first; one that has waited while this many chunks of others' rows were read goes first (0 = they take turns, a chunk each); the same output |
+| `server.pool_full` | `preempt` | A reply that grows past its reservation while the pool is full pauses, and the request placed last is preempted and read again (the same tokens); `end` = it ends with `finish_reason: length` |
+| `server.prefill_pack_rows` | `1024` | Only prompts with at most this many rows left join another's prefill step (0 = any that fits a chunk); longer prompts arriving together are read one after another, so the first gets its first token first; the same output |
 | `decode.drafts` (was `server.draft_depth`) | `13` | MTP drafts a round at most (1 … 15): a round of one or two requests chains up to this many, each stopped where its drafts' own probabilities fall (P684); rounds of more requests and a request's first drafts take 4 |
+| `decode.spec_th`, `spec_solo`, `spec_fixed` | `0.40`, `2`, `4` | P684's rule: rounds of at most `spec_solo` requests chain each one's drafts while the product of their own probabilities stays ≥ `spec_th`; larger rounds and a request's first drafts take `spec_fixed` (only how many drafts a round verifies changes) |
+| `decode.spec_th_seqs` | `[]` | The threshold by round size (1, 2, … requests; the last for larger rounds); empty = the rule above |
 | `server.drain_seconds` | `30` | Time running requests get on stop |
 | `server.plain_specials` | `true` | Special-token text a client wrote stays text (see API) |
-| `server.max_media_tokens` | `0` | A request's image / video tokens at most, counted on the expanded prompt (more: 400); 0 = only `vision.max_media_tokens` below |
+| `server.max_media_tokens` | `0` | A request's image / video tokens at most, counted on the expanded prompt (more: 400); 0 = this model's 65,536 (was `vision.max_media_tokens`) |
+| `server.fetch_urls` | `false` | Also fetch `http(s)://` media URLs, public addresses only (else `data:` URLs only; was `vision.fetch_urls`) |
 | `decode.copy` | `true` | Copy rounds (P168): a request whose reply repeats text of its history verifies that text's continuation instead of the MTP drafts — greedy: the same tokens; sampled: the same distribution |
 | `decode.copy_shared` | `true` | Copies also in rounds of several requests (in place of that request's MTP drafts, beside the others'); off = only a request decoding alone |
 | `decode.copy_rows` / `copy_match` | `16` / `8` | Verify rows of a copy round at most (2 … 16, the GDN verify records); tokens the reply must repeat before a copy is tried |
@@ -324,9 +334,8 @@ are kept in `<work>/results/serve/` for 7 days. Stopping twice is harmless; stop
 | `thinking.budget_low` / `_medium` / `_xhigh` | `0` | Thinking-token budget per effort level (0 = none) |
 | `thinking.loop_guard` | `true` | Close a looping thinking once per reply |
 | `vision.enabled` | `true` | Image / video input (the vision tower, half of every layer on each machine) |
-| `vision.fetch_urls` | `false` | Also fetch `http(s)://` media URLs (else `data:` URLs only) |
 | `vision.max_concurrent` | `1` | Requests whose media are encoded at the same time; the others wait their turn |
-| `vision.max_items` / `max_media_tokens` / `max_item_mb` | `32` / `65536` / `64` | Per request: images + videos, their placeholder tokens, one file's size |
+| `vision.max_items` / `max_item_mb` | `32` / `64` | Per request: images + videos, one file's size |
 | `vision.cache_mb` | `256` | Embeddings of recent files: a picture sent again (every turn resends it) skips the tower |
 | `loop.adapter` | empty (off) | The loop adapter's `.safetensors`, relative to the checkpoint folder (see [Loop adapter](#loop-adapter-option)); empty = the official model |
 | `loop.passes` | `2` | How many times the loop adapter runs layers 16 … 31 (1 … 8) |
@@ -450,7 +459,7 @@ prompts get the same tokens.
 
 **Images and videos**: content parts `{"type": "image_url", "image_url": {"url": ...}}` and
 `{"type": "video_url", "video_url": {"url": ...}}` in user (and tool) messages, as `data:<type>;base64,...` URLs
-(`http(s)://` when `vision.fetch_urls` is on). The pixels, video frames, timestamps, placeholder tokens and 3-D
+(`http(s)://` when `server.fetch_urls` is on). The pixels, video frames, timestamps, placeholder tokens and 3-D
 (mRoPE) positions are those of the reference deployment, bit for bit: images resized to multiples of 32 pixels within
 65,536 … 16,777,216 pixels (one token per 32×32), videos sampled at 2 frames per second (4 … 768 frames, one token
 group per two frames with its time stamp). The vision tower is split over both machines (each runs half of every

@@ -131,12 +131,16 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
 - Slots (`server.slots`, 8, at most 16; the engine keeps logits for `slots × (decode.drafts + 1)` rows): each running
   request holds one, and a slot keeps its sequence's state after the request for reuse. Each loop runs at most one
   prefill chunk (`server.chunk`, 16,384 rows), then one speculative round over every decoding sequence. A prompt whose
-  rest fits in one chunk cuts in (fewest tokens left first); longer prompts take turns, a chunk each. With
-  `server.decode_chunk` a chunk is read in pieces (≥ 512 rows) with a round between two while others decode — the same
-  bits.
+  rest fits in one chunk cuts in (fewest tokens left first); longer prompts are read fewest rows left first, one that
+  has waited while 2 chunks of others' rows were read going first (`server.prefill_shortest`, 2). While others decode
+  a chunk is read in pieces (`server.decode_chunk`, 4,096 rows) with `server.decode_rounds` (1) rounds between two —
+  the same bits.
 - Prompts read together (`server.prefill_pack`, on): prompts waiting at the same time share one fill and one last-row
-  step, up to a chunk of rows; a burst's first prompt waits up to `server.prefill_gather_ms` (30) for the requests still
-  being tokenized. The binding runs a pack over 8,192 rows as engine steps of consecutive sequences (a longer one alone,
+  step, up to a chunk of rows — only prompts with at most `server.prefill_pack_rows` (1,024) rows left join another's
+  call (a step is ≈ 136 ms + 0.159 ms a row: a longer prompt taken along would make the others wait for its rows and
+  save only the fixed part, so 4 × 8K at once are read one after another); a burst's first prompt waits up to `server.prefill_gather_ms` (30) for the requests still
+  being tokenized, and on an idle server a prompt's first read waits until 40 ms after it came
+  (`server.prefill_gather_idle_ms`). The binding runs a pack over 8,192 rows as engine steps of consecutive sequences (a longer one alone,
   in lanes), feeds each sequence's rows to the MTP head, keeps each sequence's logit row of the last-row step and makes
   the packed sequences' first drafts in one head pass — each prompt's first token, drafts and caches as read alone.
 - Decode is a speculative round (core/spec `Spec::round` on the engine's target): verify, exact accept, commit, the head over the kept rows, new
@@ -163,7 +167,8 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
   see ordinary contiguous arrays. The pool is taken at start: the smaller MemAvailable of the two nodes less
   `server.memory_free_gib` (15), at most `server.kv_pool_gib`. A request is placed when the pool holds its prompt plus
   `min(max_tokens, server.output_reserve)` (32,768) beside the running requests' reservations; a longer reply takes
-  more as it goes. `patches.kv_pool = false` (0.1.7's `server.kv_pool`): `context` tokens a slot up front.
+  more as it goes, and when the pool is full it pauses and the request placed last is preempted and read again
+  (`server.pool_full`, `preempt`: the same tokens; only a reply running alone ends with `length`). `patches.kv_pool = false` (0.1.7's `server.kv_pool`): `context` tokens a slot up front.
 - What only moves forward: each GDN layer's state S and conv history, and the PLE window. Prefix checkpoints copy
   exactly those (≈ 55 MiB, one size for any history) into a pool all slots share (`server.checkpoints`, 128, in free
   pool memory, kept by recency, never a slot's newest): before a prompt's last row (which then runs as a step of its
@@ -194,7 +199,9 @@ names), `server/chat_model.py` with `server/qwen_chat.py`, `server/media.py` and
   next chain step run only while one goes on; a greedy draft's probability is the MTP's own probability of its argmax at
   temperature 1 (P809 `spec_greedy`: one rule for every temperature). The decision for a draft reads only the drafts
   before it, so greedy tokens are plain decoding's and sampled ones keep their distribution. Rounds of three or more
-  sequences and a request's first drafts after its prompt take 4. A round verifies min(drafts, cap − 1) of them (its
+  sequences and a request's first drafts after its prompt take 4 (`[decode] spec_th` 0.40, `spec_solo` 2,
+  `spec_fixed` 4, handed to the engine's `draft_init` by `server/model.py` draft_args; `spec_th_seqs` sets a threshold
+  by round size, empty by default). A round verifies min(drafts, cap − 1) of them (its
   cap: `max_tokens`, the context, the first token the server could force) and leaves new ones.
 - **Verify**: one target step over `[last, d_0 … d_k]` of every sequence (all logits); `spec_accept` (`kernels/sample`)
   in exact integers: accept with p(d) / q(d), else draw from the residual (p − q)⁺; P016 block verification

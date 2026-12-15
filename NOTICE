@@ -27,10 +27,6 @@ This product includes code ported from or written after:
     Team — server/chat.py renders the template as its apply_chat_template does (the sandboxed Jinja environment,
     tojson); server/vision.py ports its qwen2_vl smart_resize, qwen3_vl video smart_resize and TorchvisionBackend
     resize.
-  SGLang (https://github.com/sgl-project/sglang @ 3c560089), Apache License 2.0, and z-lab/dflash
-    (https://github.com/z-lab/dflash), MIT License — engine/tests/dflash2_ref.py, a study's reference of a DFlash2
-    drafter, is written from reading SGLang's models/dflash.py and speculative/dflash_worker_v2.py and z-lab's
-    dflash/model.py (nothing imported).
 
 Not part of this repository (each under its own license):
   the model weights — Qwen/Qwen3.8-Flash-Next (Qwen Community License 1.0), quantized as

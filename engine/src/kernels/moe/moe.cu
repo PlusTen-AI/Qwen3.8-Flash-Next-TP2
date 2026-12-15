@@ -45,6 +45,7 @@
 #include "kernels/misc/p380_pdl.cuh"
 #include "kernels/expert/fmt_nvfp4.cuh"
 #include "kernels/expert/fmt_nvfp4_a4.cuh"  // P4300: the common NVFP4 W4A4 MMA (mma kind::mxf4nvf4)
+#include "kernels/moe/route_row.cuh"        // the router's row arithmetic: shared gate, softmax, top-10 (every path)
 
 namespace q38 {
 
@@ -238,44 +239,10 @@ __device__ void route_tail(const Args& a) {
     if (tok + 8 < M)
 #pragma unroll
       for (int i = 0; i < 16; i++) nx[i] = __bfloat162float(__ldcg(a.logits + size_t(tok + 8) * kExperts + lane + 32 * i));
-#pragma unroll
-    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
-    float s = 0.f;
-#pragma unroll
-    for (int i = 0; i < 16; i++) {
-      p[i] = expf(p[i] - mx);
-      s += p[i];
-    }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
-    const float rs = 1.0f / s;
-#pragma unroll
-    for (int i = 0; i < 16; i++) p[i] *= rs;
-    unsigned taken = 0, bp = 0;
-    int bi = 0;
-    auto lane_best = [&]() {  // max p among this lane's free entries, lowest index on ties
-      bp = 0;
-      bi = 16;
-#pragma unroll
-      for (int i = 0; i < 16; i++) {
-        const unsigned u = __float_as_uint(p[i]);
-        if (!((taken >> i) & 1) && (bi == 16 || u > bp)) { bp = u; bi = i; }
-      }
-    };
-    lane_best();
-    float tot = 0.f, wk = 0.f;
-    int ik = 0;
-#pragma unroll
-    for (int k = 0; k < kTopK; k++) {
-      const unsigned best = __reduce_max_sync(~0u, bp);
-      const unsigned id = __reduce_min_sync(~0u, (bp == best && bi < 16) ? unsigned(lane + 32 * bi) : 0xffffffffu);
-      if (lane == int(id & 31)) {
-        taken |= 1u << (id >> 5);
-        lane_best();
-      }
-      if (lane == k) { ik = int(id); wk = __uint_as_float(best); }
-      tot += __uint_as_float(best);
-    }
+    route::softmax(p, mx);  // (kernels/moe/route_row.cuh: every path's softmax / top-10)
+    float tot, wk;
+    int ik;
+    route::top10(p, lane, ik, wk, tot);
     if (lane < kTopK) {
       tk_i[tok][lane] = ik;
       tk_w[tok][lane] = wk / tot;
@@ -363,25 +330,8 @@ __global__ void __launch_bounds__(256, 2) k_route(Args a) {
   if (warp == 0) {  // shared expert gate of row blockIdx.x: bf16(x·wg) → bf16(sigmoid)
     const int tok = blockIdx.x;
     if (tok < M) {
-      float d = 0.f;
-      const uint4* xv = reinterpret_cast<const uint4*>(a.v + size_t(tok) * H);
-      const uint4* gv = reinterpret_cast<const uint4*>(a.sg);
-#pragma unroll
-      for (int i = 0; i < H / 256; i++) {
-        const uint4 x = __ldg(xv + lane + 32 * i), g = __ldg(gv + lane + 32 * i);
-        const uint32_t xs[4] = {x.x, x.y, x.z, x.w}, gw[4] = {g.x, g.y, g.z, g.w};
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-          const float2 xf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xs[j]));
-          const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&gw[j]));
-          d = fmaf(xf.x, gf.x, d);
-          d = fmaf(xf.y, gf.y, d);
-        }
-      }
-#pragma unroll
-      for (int o = 16; o; o >>= 1) d += __shfl_xor_sync(~0u, d, o);
-      const float gl = bf16r(d);
-      if (lane == 0) a.sig[tok] = bf16r(1.0f / (1.0f + expf(-gl)));
+      const float sg = route::shared_gate<true>(a.v + size_t(tok) * H, a.sg, lane);  // (route_row.cuh)
+      if (lane == 0) a.sig[tok] = sg;
     }
     __threadfence();
     __syncwarp();

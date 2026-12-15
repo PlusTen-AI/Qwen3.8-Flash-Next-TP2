@@ -82,6 +82,11 @@ class Engine {
   // P684 / P809: this model's stopping rule into the round loop's SpecRule (fixed, solo, th = thg; then the XX_SPEC_TH /
   // XX_SPEC_THG overrides) — the binding calls it when it makes the loop (mtp.cc)
   static void spec_rule_init(Spec& sp);
+  // P684 by round size (serve.model.toml [decode] spec_th_seqs → draft_init th_seqs; empty = off, as before): a round of
+  // B sequences runs the rule with th_seqs[min(B, size) − 1] for every draft in place of rule.th (a value ≤ 0: rule.th)
+  // — with rule.solo ≥ the slots, every round size by its own threshold (the cost of a row and of a chain step against
+  // the round's tokens a ms, mtp.cc chain)
+  std::vector<float> th_seqs;
   // after a prompt's last step (spec_begin): the drafter over that step's rows of q's slot — rows row0 … row0 + n − 1
   // at positions q.pos − n …, the token after each next[0 … n − 2] then q.last — and its first drafts
   void draft_first(SpecSeq& q, int row0, const std::vector<int>& next);

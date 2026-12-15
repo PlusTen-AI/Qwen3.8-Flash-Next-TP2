@@ -31,55 +31,38 @@ except ImportError:  # pragma: no cover — chat.py used on its own
 
 
 EFFORT_ALIAS = {"minimal": "low", "high": "xhigh", "max": "xhigh"}  # unset → "xhigh" (the template's top level)
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def thinking_mode(body):
-    """Thinking on/off and level from any of the request forms clients use, read in one place so the template and
-    the parser see the same decision: reasoning_effort (OpenAI; as vLLM it overrides chat_template_kwargs'),
-    chat_template_kwargs {enable_thinking (wins for on/off), reasoning_effort}, reasoning {enabled, effort}
-    (OpenRouter style), think (Ollama style: bool or a level).
-    Effort "none" turns thinking off wherever it comes from. Levels: minimal → low, high / max → xhigh, unset → xhigh.
-    Returns (enabled, level or None)."""
-    kw = body.get("chat_template_kwargs") or {}
-    if not isinstance(kw, dict):
-        raise ValueError("chat_template_kwargs must be an object")
-    r = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
-    think = body.get("think")
-    # top-level reasoning_effort overrides chat_template_kwargs' (vLLM 0.32 renderers/params.py), then the others
-    eff = next((v for v in (body.get("reasoning_effort"), kw.get("reasoning_effort"), r.get("effort"),
-                            think if isinstance(think, str) else None) if v is not None), None)
-    if eff is not None and (not isinstance(eff, str) or eff.lower() not in EFFORTS):
-        raise ValueError(f"reasoning effort must be one of {', '.join(EFFORTS)}, got {eff!r}")
-    eff = eff.lower() if eff is not None else None
-    if "enable_thinking" in kw:
-        en = bool(kw["enable_thinking"])
-    elif r.get("enabled") is not None:
-        en = bool(r["enabled"])
-    elif isinstance(think, bool):
-        en = think
-    else:
-        en = True
-    if eff == "none":
-        en = False
-    return en, ((EFFORT_ALIAS.get(eff, eff) or "xhigh") if en else None)
+    """Thinking on/off and level of a request: the server's own decision — the common frame's chat.thinking_mode with
+    this model's EFFORT_LEVEL / EFFORT_DEFAULT (server/chat_model.py) — so a check that renders through this module
+    (tools/vllm_render) sees what the server does. Returns (enabled, level or None)."""
+    import chat as common  # (the common frame's chat.py, at call time: it imports this module through chat_model)
+    return common.thinking_mode(body)
+
+
+_MEDIA_KIND = {"image_url": "image", "image": "image", "video_url": "video", "video": "video"}
 
 
 def _media_part(p):
-    """("image" | "video", url) of an OpenAI image_url / video_url content part, else None."""
-    for kind, key in (("image", "image_url"), ("video", "video_url")):
-        if p.get("type") == key:
-            v = p.get(key)
-            url = v.get("url") if isinstance(v, dict) else v
-            if not isinstance(url, str) or not url:
-                raise ValueError(f"a {key} part needs {key}.url")
-            return kind, url
-    return None
+    """("image" | "video", url) of an image_url / image / video_url / video content part (the common frame's media
+    parts, chat.MEDIA_PARTS), else None."""
+    t = p.get("type")
+    kind = _MEDIA_KIND.get(t)
+    if kind is None:
+        return None
+    v = p.get(t) or p.get(kind + "_url") or p.get("url")
+    url = v.get("url") if isinstance(v, dict) else v
+    if not isinstance(url, str) or not url:
+        raise ValueError(f"a {t} part needs {t}.url")
+    return kind, url
 
 
 def normalize_messages(messages, quote=None, media=None):
     """The messages as vLLM 0.32 hands them to the template (renderers/chat_utils.py), so prompts match its tokens:
-    string content → [{"type": "text", "text": s}], null → []; a tool message's text parts joined with "\n"; an
+    string content → [{"type": "text", "text": s}], null → []; text parts as the common frame takes them (chat.text_part:
+    text / input_text / output_text / refusal parts and plain strings → {"type": "text", "text": …}, a null text left
+    out, a system message's x-anthropic-billing-header line dropped); a tool message's text parts joined with "\n"; an
     assistant's `reasoning` (wins) / `reasoning_content` set as both; tool_calls arguments (JSON string) → object
     (None / "" / invalid / not an object → {}), an empty tool_calls list dropped.
     media (a list, when the server has vision): image_url / video_url parts become the template's {"type": "image"} /
@@ -91,26 +74,32 @@ def normalize_messages(messages, quote=None, media=None):
     messages are merged into one string at the front ("\\n\\n" between them, a list's text parts by "\\n") — current
     vLLM's rule for a template that does not name the developer role (this one does not; common/server/chat.py
     normalize_messages does the same for the other engines)."""
+    import chat as common  # (the common frame's chat.py: loaded by then — it imports this module through chat_model)
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty list")
     out, dev = [], False
-    for m in messages:
+    for i, m in enumerate(messages):
         if not isinstance(m, dict) or "role" not in m:
             raise ValueError("each message needs a role")
         m = dict(m)
+        role = m["role"]
         if m["role"] == "developer":
             m["role"], dev = "system", True
         c = m.get("content")
-        parts = [{"type": "text", "text": c}] if isinstance(c, str) else [] if c is None else list(c)
-        for i, p in enumerate(parts):
+        if c is not None and not isinstance(c, (str, list)):
+            raise ValueError(f"messages[{i}].content must be a string or an array of content parts")
+        parts = []
+        for p in ([{"type": "text", "text": c}] if isinstance(c, str) else c or []):
             mp = _media_part(p) if isinstance(p, dict) and media is not None else None
             if mp:
                 media.append(mp)
-                parts[i] = {"type": mp[0]}
-            elif not isinstance(p, dict) or p.get("type") != "text":
-                kind = p.get("type") if isinstance(p, dict) else type(p).__name__
-                raise ValueError(f"content part type '{kind}' is not supported by this server"
-                                 f"{'' if media is not None else ' (vision is off)'}")
+                parts.append({"type": mp[0]})
+                continue
+            if isinstance(p, dict) and p.get("type") in _MEDIA_KIND:
+                raise ValueError(f"content part type '{p['type']}' is not supported by this server (vision is off)")
+            t = common.text_part(i, role, p, media is not None)
+            if t is not None:
+                parts.append({"type": "text", "text": t})
         if quote:  # every role: a system prompt is client text too (agents put files in it)
             parts = [dict(p, text=quote(p.get("text", ""))) if p.get("type") == "text" else p for p in parts]
         if m["role"] == "tool" and all(isinstance(p, dict) and p.get("type") == "text" for p in parts):
@@ -249,13 +238,6 @@ class Chat:
         if tools:
             kw["tools"] = tools
         return self.tmpl.render(messages=messages, bos_token="", eos_token="<|im_end|>", **kw)
-
-    def thinking(self, reasoning_effort=None, kwargs=None):
-        """Does generation start inside <think> (the parser's initial state)?"""
-        kw = kwargs or {}
-        if "enable_thinking" in kw:
-            return bool(kw["enable_thinking"])
-        return reasoning_effort != "none"
 
     def quote(self, s):
         """The markers in s (every added token's text) as sentinels, for encode_shielded."""

@@ -24,7 +24,22 @@ WORLDS = (2,)
 # a request's first drafts SPEC_FIXED (4). The binding verifies min(drafts, cap − 1) of them (a sampled sequence's drawn
 # drafts all, the cap cutting what it emits) and leaves as many new ones.
 DRAFTS = 13
-SPEC_FIXED = 4     # (the engine's SpecRule.fixed — model/mtp.cc kRuleFixed; the start line's words below)
+# P684's rule (core/spec.h SpecRule), handed to draft_init as th / fixed / solo (docs/iface.md §2 draft_args) — the
+# engine's own defaults (model/mtp.cc kRuleFixed / kRuleSolo / kRuleTh) are the same numbers, so passing them changes
+# nothing; a [decode] spec_fixed / spec_solo / spec_th setting overrides them, Q38_SPEC_TH wins over th
+SPEC_FIXED = 4     # drafts in rounds of more than SPEC_SOLO sequences and a request's first drafts
+SPEC_SOLO = 2      # the stopping rule runs in rounds of at most this many sequences
+SPEC_TH = 0.40     # the threshold for every draft t2 … t16 (core/spec.h kSpecRuleMax 16)
+# P684 by round size (model/mtp.cc chain, Engine::th_seqs): [decode] spec_th_seqs = the threshold for every draft in a
+# round of 1, 2, … sequences (the last for larger rounds); empty (the default) = SPEC_TH in rounds of ≤ SPEC_SOLO, fixed
+# in larger ones, as before. With spec_solo ≥ the slots every round size drafts by its own threshold: SPEC_TH_SEQS_RULE
+# (the drafter rule's form, 12-13 width table of results/runs/2026-12-13-qwen-compare/qmd/run1.log, θ_B = λ_B · ΔT_B,
+# th_B = θ_B / r, r 0.75 — λ_B the round's tokens a ms of all its sequences, ΔT_B one more verify row at B + half a
+# chain step (a sequence lengthens the chain only when it is the longest): B 1–2 0.40 as measured (P684), B 4: λ 0.20
+# (code / prose 207 / 200 tok/s), row 1.1 ms (B 4 × 4 → 5 rows 47.1 → 52.7 ms), step 1.6 ms (6.5 ms for 4) → 0.38 /
+# 0.75 = 0.51; B 8 (estimate, not measured: λ ~0.27, row ~0.85 ms, step ~2 ms) → 0.68; B 3, 5–7 between). Not the
+# default: chosen against today's values by c 4 / c 8 rounds on the GPU (conc_prof variants solo= / ths=)
+SPEC_TH_SEQS_RULE = (0.40, 0.40, 0.46, 0.51, 0.55, 0.60, 0.64, 0.68)
 DRAFTS_RANGE = (1, 15)
 DRAFTER = "mtp"
 VERIFY_ROWS = 16   # rows of one sequence in a verify step at most (kGdnRecRows): decode.copy_rows ≤ 16
@@ -33,17 +48,37 @@ PROB_DRAFTS = False
 INIT_CALLS = ()    # (the MTP head is made at init: cfg.draft)
 
 
+def _rule(dc):
+    """P684's rule from serve.model.toml [decode] (spec_th: one threshold for every draft, t2 … t16; spec_fixed;
+    spec_solo; spec_th_seqs: by round size), the constants above when not set → (th list, fixed, solo, th_seqs)"""
+    th = float(dc.get("spec_th", SPEC_TH))
+    ts = [float(x) for x in dc.get("spec_th_seqs", [])]
+    if any(not 0.0 <= x <= 1.0 for x in ts):
+        raise ValueError(f"decode.spec_th_seqs: thresholds 0 … 1, got {ts}")
+    return [th] * 15, int(dc.get("spec_fixed", SPEC_FIXED)), int(dc.get("spec_solo", SPEC_SOLO)), ts
+
+
 def draft_args(S):
-    """draft_init's args: the drafts a round at most (decode.drafts). S None (tests): the binding's default (init's)."""
-    return {} if S is None else {"depth": int(S["decode"].get("drafts", DRAFTS))}
+    """draft_init's args (docs/iface.md §2; engine/tests/bind/engine.cpp): the drafts a round at most (depth =
+    decode.drafts) and P684's rule — th = [t2, t3, …], fixed, solo (_rule above; Q38_SPEC_TH wins over th). S None
+    (tests): the binding's defaults (init's cfg.draft, model/mtp.cc's rule)."""
+    if S is None:
+        return {}
+    dc = S["decode"]
+    th, fixed, solo, ts = _rule(dc)
+    return {"depth": int(dc.get("drafts", DRAFTS)), "th": th, "fixed": fixed, "solo": solo, "th_seqs": ts}
 
 
 def verify_note(S):
     """the start line's words for how a round's drafts are verified (main.py)"""
-    nd, pt = int(S["decode"].get("drafts", DRAFTS)), S.get("patches", {})
+    dc, pt = S["decode"], S.get("patches", {})
+    nd = int(dc.get("drafts", DRAFTS))
     if not pt.get("spec_adapt", True):
         return "every one verified"
-    return f"rounds of ≤ 2 sequences by the stopping rule up to {nd} (P684), more sequences {min(nd, SPEC_FIXED)}"
+    _, fixed, solo, ts = _rule(dc)
+    by = f" (by round size: {' / '.join(f'{x:g}' for x in ts)})" if ts else ""
+    more = f", more sequences {min(nd, fixed)}" if solo < S["server"]["slots"] else ""
+    return f"rounds of ≤ {solo} sequences by the stopping rule up to {nd}{by} (P684){more}"
 
 
 def init_extra(S):

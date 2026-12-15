@@ -2,7 +2,7 @@
 tower's place in the engine's call order.
 
 Request side (rank 0, a media worker thread of the HTTP front: chat_model.Chat.encode_chat): items() fetches each
-(kind, url) (data: URLs; http(s):// only with vision.fetch_urls), keeps the request's limits and decodes and
+(kind, url) (data: URLs; http(s):// with server.fetch_urls, server/mediaurl.py), keeps the request's limits and decodes and
 preprocesses what the embeddings cache does not have (vision.py — the reference's pixels; at most
 vision.max_concurrent requests at once); each such item becomes a tower job, queued (one job per file: a second
 request with the same file shares it). prompt() expands the template's placeholders and builds the mRoPE positions
@@ -30,8 +30,6 @@ embeddings cache's and one request's embeddings') is taken at start (Tower.profi
 Embeddings are kept by file (kind + sha256 of the bytes) up to vision.cache_mb, least recently used dropped first: a
 picture sent again (every turn of a conversation resends it) skips decoding and the tower. Bad input → ValueError
 (400)."""
-import base64
-import binascii
 import bisect
 import collections
 import dataclasses
@@ -39,14 +37,18 @@ import hashlib
 import os
 import threading
 import time
-import urllib.request
 
 import torch
 
+import mediaurl  # (the common server's: server.fetch_urls and its guards)
 import qlog
 import vision
 
-CFG = None    # S["vision"] when the tower runs here (rank 0, start()); None: images / videos are refused
+# S["vision"] when the tower runs here (rank 0, start()), with "max_media_tokens" = media_tokens(S); None: images /
+# videos are refused
+CFG = None
+MAX_MEDIA_TOKENS = 65536  # a request's image / video tokens when server.max_media_tokens is 0 (this model's own)
+FETCH_TIMEOUT = 30.0      # seconds, an http(s) media URL from connect to its last byte
 TOWER = None  # rank 0's half of the vision tower
 TOWER_S_PER_ROW = 4.3e-6  # first guess of one block's time per patch row (4096² picture: 65,536 rows, 0.28 s a block)
 
@@ -161,42 +163,29 @@ def start(eng, rank, S, model_dir):
                           f"{time.time() - t0:.1f} s")
         return Calls(eng, tower, False)
     # held beside the tower's working memory: the embeddings cache and one request's embeddings (pieces + their cat)
-    hold = float(vs["cache_mb"]) * 2**20 + 2 * int(vs["max_media_tokens"]) * tower.out_hidden * 2
+    mt = media_tokens(S)
+    hold = float(vs["cache_mb"]) * 2**20 + 2 * mt * tower.out_hidden * 2
     peak, ps = tower.profile(hold_bytes=hold)
-    CFG, TOWER, _sem = dict(vs), tower, threading.BoundedSemaphore(max(1, int(vs["max_concurrent"])))
+    CFG, TOWER, _sem = dict(vs, max_media_tokens=mt), tower, threading.BoundedSemaphore(max(1, int(vs["max_concurrent"])))
     qlog.ok("vision", f"tower over 2 ranks · {tower.nbytes() / 2**30:.2f} GiB here · peak {peak:.1f} GiB held (largest "
                       f"picture and video with the embeddings' room, {ps:.1f} s) · {time.time() - t0:.1f} s · up to "
-                      f"{vs['max_items']} images / videos and {vs['max_media_tokens']:,} media tokens per request · "
-                      f"{vs['max_concurrent']} decoded at a time · URLs {'on' if vs['fetch_urls'] else 'off (data: only)'}")
+                      f"{vs['max_items']} images / videos and {mt:,} media tokens per request · "
+                      f"{vs['max_concurrent']} decoded at a time · URLs "
+                      f"{'on' if S['server']['fetch_urls'] else 'off (data: only)'}")
     return Calls(eng, tower, True)
 
 
 # ---- request side (a media worker thread) ---------------------------------------------------------------------------
 def fetch(url):
-    cap = int(float(CFG["max_item_mb"]) * 2**20)
-    if url.startswith("data:"):
-        head, sep, data = url.partition(",")
-        if not sep or ";base64" not in head:
-            raise ValueError("a media data: URL must be base64 (data:<type>;base64,...)")
-        if len(data) > cap * 4 // 3 + 4:
-            raise ValueError(f"a media file is larger than {CFG['max_item_mb']} MB")
-        try:
-            raw = base64.b64decode(data, validate=False)
-        except (binascii.Error, ValueError):
-            raise ValueError("invalid base64 in a media data: URL") from None
-    elif url.startswith(("http://", "https://")):
-        if not CFG["fetch_urls"]:
-            raise ValueError("this server does not fetch media URLs (vision.fetch_urls); send the file as a data: URL")
-        try:
-            with urllib.request.urlopen(url, timeout=30) as r:
-                raw = r.read(cap + 1)
-        except OSError as e:
-            raise ValueError(f"could not fetch {url[:100]}: {e}") from None
-    else:
-        raise ValueError("media URLs must be data: URLs" + ("" if not CFG["fetch_urls"] else " or http(s)://"))
-    if len(raw) > cap:
-        raise ValueError(f"a media file is larger than {CFG['max_item_mb']} MB")
-    return raw
+    """data: (base64 or percent-encoded) or http(s) — the common fetch (server/mediaurl.py: server.fetch_urls, public
+    addresses only, redirects checked, FETCH_TIMEOUT from connect to last byte) — up to vision.max_item_mb."""
+    return mediaurl.get(url, int(float(CFG["max_item_mb"]) * 2**20), FETCH_TIMEOUT, "a media file", "qwen38-plus")
+
+
+def media_tokens(S):
+    """a request's image / video tokens at most: server.max_media_tokens (vision.max_media_tokens: its old name), 0 =
+    this model's MAX_MEDIA_TOKENS"""
+    return int(S["server"]["max_media_tokens"]) or MAX_MEDIA_TOKENS
 
 
 def items(parts):
@@ -228,7 +217,7 @@ def items(parts):
     n = sum(it.m.tokens for it in out)
     if n > int(CFG["max_media_tokens"]):
         raise ValueError(f"the images and videos of this request take {n:,} tokens; this server allows "
-                         f"{int(CFG['max_media_tokens']):,} (vision.max_media_tokens)")
+                         f"{int(CFG['max_media_tokens']):,} (server.max_media_tokens)")
     for it in new:
         it.job = _queue(it.key, it.m)
         it.m = dataclasses.replace(it.m, pixels=None)

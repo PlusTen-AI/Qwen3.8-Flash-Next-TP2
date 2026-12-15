@@ -13,9 +13,9 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
-#include <unordered_map>
 
 #include "core/comm.h"
+#include "core/drafter.h"  // StFile
 #include "core/log.h"
 #include "core/names.h"
 
@@ -119,26 +119,14 @@ J parse(const std::string& text, const std::string& what) {
   return v;
 }
 
-// ---- the adapter's tensors -------------------------------------------------------------------------------------------
+// ---- the adapter's tensors: the whole file's bytes through core/drafter.h StFile (the engines' one safetensors parser)
 struct St {
-  struct Ten {
-    std::vector<int64_t> shape;
-    uint64_t lo = 0, hi = 0;
-  };
-  std::string path;
-  std::vector<uint8_t> file;  // the whole file; the tensors' bytes from `base` (8 + the header's length)
-  uint64_t base = 0;
-  std::unordered_map<std::string, Ten> t;
+  StFile f;
+  // the whole FP32 tensor, its shape and extent checked
   std::vector<float> get(const std::string& name, const std::vector<int64_t>& shape) const {
-    auto it = t.find(name);
-    if (it == t.end()) qlog::fail("loop", "%s: no tensor %s", path.c_str(), name.c_str());
-    if (it->second.shape != shape) qlog::fail("loop", "%s: %s has another shape", path.c_str(), name.c_str());
-    size_t n = 1;
-    for (int64_t d : shape) n *= size_t(d);
-    if (it->second.hi - it->second.lo != n * 4 || base + it->second.hi > file.size())
-      qlog::fail("loop", "%s: %s: bad extent", path.c_str(), name.c_str());
-    std::vector<float> v(n);
-    std::memcpy(v.data(), file.data() + base + it->second.lo, n * 4);
+    const std::vector<uint8_t> b = f.get(name, "F32", shape);
+    std::vector<float> v(b.size() / 4);
+    std::memcpy(v.data(), b.data(), b.size());
     return v;
   }
 };
@@ -200,26 +188,10 @@ std::vector<uint8_t> adapter_file(const std::string& path, int rank, Comm& c, cu
 }
 
 St parse_st(const std::string& path, std::vector<uint8_t> file) {
-  St st;
-  st.path = path;
-  uint64_t n = 0;
-  if (file.size() >= 8) std::memcpy(&n, file.data(), 8);
-  if (n == 0 || n > (64u << 20)) qlog::fail("loop", "%s: not a safetensors file", path.c_str());
-  if (file.size() < 8 + n) qlog::fail("loop", "%s: short file", path.c_str());
-  const std::string hdr(reinterpret_cast<const char*>(file.data()) + 8, n);
-  st.base = 8 + n;
-  st.file = std::move(file);
-  const J h = parse(hdr, path + " header");
-  for (const auto& kv : h.o) {
-    if (kv.first == "__metadata__") continue;
-    const J *dt = kv.second.get("dtype"), *sh = kv.second.get("shape"), *of = kv.second.get("data_offsets");
-    if (!dt || !sh || !of || of->a.size() != 2) qlog::fail("loop", "%s: tensor %s", path.c_str(), kv.first.c_str());
-    if (dt->s != "F32") qlog::fail("loop", "%s: %s is %s (the adapter is FP32)", path.c_str(), kv.first.c_str(), dt->s.c_str());
-    St::Ten t;
-    for (const J& d : sh->a) t.shape.push_back(int64_t(d.n));
-    t.lo = uint64_t(of->a[0].n), t.hi = uint64_t(of->a[1].n);
-    st.t[kv.first] = t;
-  }
+  St st{StFile(path, std::move(file), "loop")};
+  for (const auto& kv : st.f.tensors())
+    if (kv.second.dtype != "F32")
+      qlog::fail("loop", "%s: %s is %s (the adapter is FP32)", path.c_str(), kv.first.c_str(), kv.second.dtype.c_str());
   return st;
 }
 
@@ -486,7 +458,7 @@ LoopW* loop_load(const std::string& path, int T, int rank, const Weights& W, Com
   for (int j = 0; j < kCoda; j++) w->coda.push_back(lora(co[j], kCore1 + j, 0));
   char buf[256];
   std::snprintf(buf, sizeof buf, "%zu tensors · %d passes (slots p_idx / rem_idx clamped at %d) · α/r %.3g · %.1f MiB "
-                "adapter + %.1f MiB shared experts", st.t.size(), T, cap, alpha / kR, w->arena_bytes / 1048576.0,
+                "adapter + %.1f MiB shared experts", st.f.tensors().size(), T, cap, alpha / kR, w->arena_bytes / 1048576.0,
                 w->lin_bytes / 1048576.0);
   w->note = buf;
   return w;
