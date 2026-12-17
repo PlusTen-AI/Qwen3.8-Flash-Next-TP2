@@ -19,23 +19,22 @@ acceptance, two-rail RDMA between the Sparks, images and videos. No quality is t
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-**Decode on 2x DGX Spark, tok/s** (plus 0.1.4 · `server/bench_lite.py` · 131K-token context · effort xhigh ·
-default sampling T 1.0, top_k 20, top_p 0.95 · seed 1)
+**Decode on 2x DGX Spark, tok/s** (Plus 1.6.21 · our agent bench, 2026-12-18 · 131K-token agent context · effort
+xhigh · default sampling T 1.0, top_k 20, top_p 0.95 · seed 1)
 
 | | one agent | four agents at once, total |
 | --- | ---: | ---: |
-| writing | **91.3** | **204** |
-| code | 94 | 231 |
-| JSON | 117 | 283 |
-| counting | 122 | 319 |
+| writing | **92.4** | **193.7** |
+| code | 108.5 | 216.4 |
+| JSON | 136.6 | 283.1 |
+| counting | 184.0 | 304.4 |
 
-**Prompts** (plus 0.1.4 · `server/bench_lite.py`)
+**Prompts** (Plus 1.6.21 · our agent bench, 2026-12-18)
 
 | | tok/s | first token |
 | --- | ---: | ---: |
-| reading a 128K prompt | **5,032** | 26 s |
-| reading a 640K prompt | 4,669 | 138 s |
-| an agent's next turn after a tool result | | **1.6 s** |
+| reading a 128K prompt | **5,509** | 23.9 s |
+| an agent's next turn after a tool result (+7.9K new tokens) | | **2.0 s** |
 
 Context: **655,360** tokens a request · **~2.13M** in the shared KV pool (15 GiB kept free).
 
@@ -49,7 +48,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image (`qwen38-plus`), both Sparks the very same one.
 
-**Engine: Plus 1.6.21** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
+**Engine: Plus 1.6.22** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one model. It
 serves NVIDIA's [`Qwen3.8-Flash-Next-FP4-Local`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) checkpoint
 (`b9ce18a6`) at tensor parallel 2, one rank on each Spark (GB10, 128 GB unified memory), over their ConnectX-7 cable.
 The weights run as stored, at the precision NVIDIA's own serving recipe for this checkpoint runs them:
@@ -105,47 +104,35 @@ refused with a 400 rather than ignored (the prompt's log-probabilities on `/v1/c
 
 ## Performance
 
-Measured on one pair (2026-11-30, engine 0.1.4) with `server/bench_lite.py`: a 131K-token context, effort xhigh (the
-template's top level, also what a request without an effort gets), default sampling (T 1.0, top_k 20, top_p 0.95),
-seed 1, answers written to their end (8,192 tokens at most); served defaults (8 slots, MTP depth 4). Decode is tokens
-written after the first over the writing time.
+Measured on one pair (2026-12-18, engine 1.6.21) with our agent bench: a real 131K-token agent conversation as the
+context, effort xhigh (the template's top level, also what a request without an effort gets), default sampling (T 1.0,
+top_k 20, top_p 0.95), seed 1; served defaults (8 slots). Decode is tokens written after the first over the writing
+time; n at once is the total over a 90 s window, each stream sending its next request as soon as one ends.
 
 The summary is at the top. In detail:
 
-**1 to 4 at once** (131K-token context · effort xhigh · T 1.0, top_k 20, top_p 0.95 · seed 1)
+**1 to 4 at once** (131K-token agent context · effort xhigh · T 1.0, top_k 20, top_p 0.95 · seed 1)
 
 | | 1 | 2 | 3 | 4 |
 | --- | ---: | ---: | ---: | ---: |
-| decode, total tok/s | **91.3** | 134.6 | 166.2 | **204.2** |
-| accepted | 59% | 58% | 56% | 60% |
-| prefill, total tok/s (cold 130K prompts) | **5,056** | 5,034 | 5,034 | 5,021 |
-| slowest first token | 26 s | 52 s | 78 s | 104 s |
+| decode, total tok/s | **92.4** | 129.8 | 166.7 | **193.7** |
+| accepted | 46% | 46% | 51% | 51% |
+
+Four cold 128K prompts at once read at 5,560 tok/s in total (the slowest first token at 94.5 s).
 
 Decode depends on how predictable the text is (accepted = drafts the model kept):
 
-**Decode by item, tok/s** (131K-token context · effort xhigh · T 1.0, top_k 20, top_p 0.95 · seed 1)
+**Decode by item, tok/s** (131K-token agent context + one task · effort xhigh · T 1.0, top_k 20, top_p 0.95 · seed 1)
 
 | | 1 at once | accepted | 4 at once | accepted |
 | --- | ---: | ---: | ---: | ---: |
-| coding | **94.1** | 61% | **231.0** | 61% |
-| JSON | 116.5 | 80% | 283.1 | 82% |
-| reasoning | 90.2 | 58% | 238.1 | 62% |
-| summary | 106.6 | 74% | 258.7 | 73% |
-| prose | 103.6 | 70% | 237.5 | 68% |
-| prose (Korean) | 88.2 | 55% | 188.4 | 43% |
-| counting | 121.7 | 89% | 318.9 | 94% |
-
-**Prefill by prompt length** (one cold read each · the next turn of that conversation: +6,718 new tokens, the rest
-reused)
-
-| prompt | first token | tok/s | next turn (+6.7K new tokens) |
-| ---: | ---: | ---: | ---: |
-| 8K | 1.7 s | 4,760 | 1.4 s |
-| 32K | 6.4 s | 5,128 | 1.5 s |
-| 128K | **25.9 s** | **5,032** | **1.6 s** |
-| 256K | 52.6 s | 4,944 | 1.7 s |
-| 512K | 109.2 s | 4,790 | 2.2 s |
-| 640K | 138.2 s | 4,669 | 2.1 s |
+| coding | **108.5** | 56% | **216.4** | 58% |
+| JSON | 136.6 | 62% | 283.1 | 79% |
+| reasoning | 94.2 | 49% | 216.0 | 58% |
+| summary | 91.2 | 50% | 206.6 | 56% |
+| prose | 66.2 | 34% | 140.9 | 28% |
+| prose (Korean) | 94.5 | 49% | 149.3 | 30% |
+| counting | 184.0 | 88% | 304.4 | 89% |
 
 - Prompts are read in 16,384-token chunks (3.3 s each at 128K); while requests are decoding, a chunk is read in pieces
   of 4,096 rows with a round after each (`server.decode_chunk`, `decode_rounds`); prompts that need several chunks are
@@ -367,10 +354,10 @@ From the adapter's card (its runs, not ours):
 
 ### Speed and memory here
 
-Measured on one pair (2026-12-06, engine 1.6.2) with the inputs of [Performance](#performance); off = the numbers
-there (engine 0.1.4) and the 640K needle of 2026-12-05 (engine 1.5.0).
+Measured on one pair (2026-12-06, engine 1.6.2) with `server/bench_lite.py` (131K-token context, effort xhigh, default
+sampling, seed 1); off = the same bench on engine 0.1.4 (2026-11-30) and the 640K needle of 2026-12-05 (engine 1.5.0).
 
-**Loop off and on** (131K-token context · bench_lite · the inputs of [Performance](#performance))
+**Loop off and on** (131K-token context · `server/bench_lite.py` · effort xhigh · default sampling · seed 1)
 
 | | off (0.1.4) | on (1.6.2) | on / off |
 | --- | ---: | ---: | ---: |
