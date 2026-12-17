@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.6.20 — 2026-12-17
+- common: OpenAI predicted outputs as a copy-draft source, measuring tools follow the served KV pool, EXL3 prefill / decode and vision attention options, the prefill fill_more and checkpoint-at-prefix hooks; outputs unchanged by default
+- image `qwen38-plus:a05bc74a` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.6.19 — 2026-12-15
 - serving, the same output (only the calls and their order change): on an idle server a prompt's first read waits until 40 ms after it came, so a burst whose requests arrive tens of ms apart is read together (`server.prefill_gather_idle_ms` 40; a lone request waits the 40 ms: a cold 8K prompt's first token 1.51 → 1.54–1.55 s at the server); long prompts arriving together are read fewest rows left first, one that waited 2 chunks of others' rows first (`server.prefill_shortest` 2); while others decode a prompt is read in pieces of 4,096 rows with one round after each (`server.decode_chunk` 4096, `decode_rounds` 1); only prompts with at most 1,024 rows left join another's prefill call (`server.prefill_pack_rows` 1024); a reply that finds the pool full pauses and the request placed last is preempted and read again, the same tokens (`server.pool_full` "preempt"). Measured (one pair, server): 4 at once, first token median 0.332 s (0.540 before); 4 × 18K a second apart, first tokens 3.48 / 6.45 / 10.47 / 12.70 s (the first as alone); a stream's longest gap while another's prompt is read 3.18 → 1.29 s
 - speculative decoding: P684's rule as settings, today's values — `[decode] spec_th` 0.40, `spec_solo` 2, `spec_fixed` 4 (handed to the engine's draft_init; `Q38_SPEC_TH` wins) and `spec_th_seqs` (a threshold by round size; empty = the rule above). The rule by round size against today's values in one load: 8 at once at the serving sampling, code 313.0 → 290.7 and prose 269.0 → 249.9 tok/s, so the default stays
